@@ -1,0 +1,528 @@
+From aa388e4a63106dda115a573d6d1c105e22f6174b Mon Sep 17 00:00:00 2001
+From: Adriaan de Haan <adriaan.dehaan@gmail.com>
+Date: Wed, 30 Dec 2026 14:16:23 +0000
+Subject: [PATCH 2/5] ausf: Nausf_UPUProtection for UE parameters update
+
+Adds the AUSF side of the UE parameters update via the UDM control plane
+(TS 33.501 6.15, TS 29.509 5.4). Changes are in src/ausf only.
+
+- POST /nausf-upuprotection/v1/{supi}/ue-upu (UpuInfo) -> 200
+  UpuSecurityInfo: UPU-MAC-IAUSF (TS 33.501 A.19, FC 0x7B) over the
+  UE parameters update list (TS 24.501 9.11.3.53A) that the AUSF encodes
+  from upuDataList; CounterUPU (TS 33.501 6.15.2.2: 0x0001 after a new
+  KAUSF, +1 per MAC, 503 COUNTER_WRAP before it wraps); UPU-XMAC-IUE
+  (A.20, FC 0x7C) when upuAckInd is set.
+- Only a KAUSF from a completed, successful authentication is used: while
+  a (re)authentication is ongoing, or after it failed, the request gets
+  409 Conflict.
+- The nausf-upuprotection service, with UDM as allowed NF type, in the
+  AUSF's NF profile.
+- The counter is bound to SHA-256(KAUSF), so no copy of the key outlives
+  the AUSF's UE context; it is removed with the UE context that holds the
+  KAUSF, the rest at exit.
+
+lib/sbi has no model for this service; ausf-upu.c handles the request
+before the lib/sbi parser.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ausf/ausf-sm.c   |   7 +
+ src/ausf/ausf-upu.c  | 352 +++++++++++++++++++++++++++++++++++++++++++
+ src/ausf/ausf-upu.h  |  30 ++++
+ src/ausf/context.c   |   3 +
+ src/ausf/meson.build |   1 +
+ src/ausf/sbi-path.c  |  13 ++
+ 6 files changed, 406 insertions(+)
+ create mode 100644 src/ausf/ausf-upu.c
+ create mode 100644 src/ausf/ausf-upu.h
+
+diff --git a/src/ausf/ausf-sm.c b/src/ausf/ausf-sm.c
+index 9e8f08a14..636a795fb 100644
+--- a/src/ausf/ausf-sm.c
++++ b/src/ausf/ausf-sm.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "sbi-path.h"
++#include "ausf-upu.h"
+ #include "nnrf-handler.h"
+ 
+ void ausf_state_initial(ogs_fsm_t *s, ausf_event_t *e)
+@@ -86,6 +87,12 @@ void ausf_state_operational(ogs_fsm_t *s, ausf_event_t *e)
+             break;
+         }
+ 
++        /* Nausf_UPUProtection (no lib/sbi support) */
++        if (ausf_upu_is_request(request)) {
++            ausf_upu_handle_request(stream, request);
++            break;
++        }
++
+         rv = ogs_sbi_parse_request(&message, request);
+         if (rv != OGS_OK) {
+             /* 'message' buffer is released in ogs_sbi_parse_request() */
+diff --git a/src/ausf/ausf-upu.c b/src/ausf/ausf-upu.c
+new file mode 100644
+index 000000000..8c9bf1c6b
+--- /dev/null
++++ b/src/ausf/ausf-upu.c
+@@ -0,0 +1,352 @@
++/*
++ * Nausf_UPUProtection (TS 29.509 5.4) for the UE
++ * parameters update via the UDM control plane (TS 33.501 6.15).
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ *
++ * Open5GS 2.8.0 has the UpuInfo/UpuData models but no UPU service, so this
++ * file reads the request JSON itself and keeps lib/ unchanged:
++ *
++ *   POST /nausf-upuprotection/v1/{supi}/ue-upu   UpuInfo
++ *     -> 200 UpuSecurityInfo {upuMacIausf, counterUpu, upuXmacIue}
++ *
++ * UPU-MAC-IAUSF (TS 33.501 A.19): KDF(KAUSF, FC 0x7B, P0 = the UE parameters
++ * update list as TS 24.501 9.11.3.53A from octet 23, P1 = CounterUPU), the
++ * 128 least significant bits. UPU-XMAC-IUE (A.20): FC 0x7C, P0 = 0x01.
++ * CounterUPU (6.15.2.2): 0x0001 for the first MAC after a new KAUSF, then
++ * +1 per MAC; COUNTER_WRAP (503) before it would wrap.
++ *
++ * TS 29.509 carries the UPU data as JSON (UpuData), TS 33.501 MACs their
++ * TS 24.501 encoding: the AUSF encodes the list here exactly as the AMF
++ * builds the container (amf-upu.c), in upuDataList order.
++ */
++
++#include "ausf-upu.h"
++
++#define UPU_API_ROOT "/nausf-upuprotection/"
++#define UPU_API_PREFIX "/nausf-upuprotection/v1/"
++#define UPU_MAX_LIST 2048
++
++/*
++ * CounterUPU per SUPI, bound to the KAUSF it belongs to. An entry lives as
++ * long as the AUSF UE context that holds that KAUSF (ausf_upu_ue_remove()).
++ */
++typedef struct upu_counter_s {
++    char *supi;                                /* the hash key */
++    uint8_t kausf_id[OGS_SHA256_DIGEST_SIZE];  /* SHA-256(KAUSF), not the key */
++    uint16_t next;
++} upu_counter_t;
++
++static ogs_hash_t *upu_counters;
++
++static void upu_counter_free(upu_counter_t *ctr)
++{
++    ogs_hash_set(upu_counters, ctr->supi, strlen(ctr->supi), NULL);
++    ogs_free(ctr->supi);
++    ogs_free(ctr);
++}
++
++void ausf_upu_ue_remove(ausf_ue_t *ausf_ue)
++{
++    upu_counter_t *ctr = NULL;
++
++    ogs_assert(ausf_ue);
++
++    if (!upu_counters || !ausf_ue->supi)
++        return;
++    /* only the SUPI's current context: an older one never held its KAUSF */
++    if (ausf_ue_find_by_supi(ausf_ue->supi) != ausf_ue)
++        return;
++    ctr = ogs_hash_get(upu_counters, ausf_ue->supi, strlen(ausf_ue->supi));
++    if (ctr)
++        upu_counter_free(ctr);
++}
++
++void ausf_upu_final(void)
++{
++    ogs_hash_index_t *hi = NULL;
++
++    if (!upu_counters)
++        return;
++    while ((hi = ogs_hash_first(upu_counters)))
++        upu_counter_free(ogs_hash_this_val(hi));
++    ogs_hash_destroy(upu_counters);
++    upu_counters = NULL;
++}
++
++bool ausf_upu_is_request(ogs_sbi_request_t *request)
++{
++    return request && request->h.uri &&
++        strstr(request->h.uri, UPU_API_ROOT) != NULL;
++}
++
++/* TS 33.501 A.19 / A.20: KDF (TS 33.220 B.2) with P0 and P1 = CounterUPU */
++static void upu_mac(const uint8_t *kausf, uint8_t fc,
++        const uint8_t *p0, size_t l0, uint16_t counter, uint8_t mac[16])
++{
++    uint8_t s[1 + UPU_MAX_LIST + 2 + 2 + 2];
++    uint8_t out[OGS_SHA256_DIGEST_SIZE];
++    size_t n = 0;
++
++    ogs_assert(l0 <= UPU_MAX_LIST);
++    s[n++] = fc;
++    memcpy(s + n, p0, l0);
++    n += l0;
++    s[n++] = (l0 >> 8) & 0xff;
++    s[n++] = l0 & 0xff;
++    s[n++] = (counter >> 8) & 0xff;
++    s[n++] = counter & 0xff;
++    s[n++] = 0x00;
++    s[n++] = 0x02;
++    ogs_hmac_sha256(kausf, OGS_SHA256_DIGEST_SIZE, s, n, out, sizeof(out));
++    memcpy(mac, out + 16, 16);
++}
++
++/* a RoutingId (1 to 4 digits) as the routing indicator octets of
++ * TS 24.501 9.11.3.4 (data set type 0100, ME routing indicator update) */
++static bool upu_routing_id(const char *ri, uint8_t out[2])
++{
++    uint8_t d[4] = { 0xf, 0xf, 0xf, 0xf };
++    size_t i, n = strlen(ri);
++
++    if (n < 1 || n > 4)
++        return false;
++    for (i = 0; i < n; i++) {
++        if (ri[i] < '0' || ri[i] > '9')
++            return false;
++        d[i] = ri[i] - '0';
++    }
++    out[0] = (d[1] << 4) | d[0];
++    out[1] = (d[3] << 4) | d[2];
++    return true;
++}
++
++/*
++ * The UE parameters update list (TS 24.501 9.11.3.53A, octet 23 on) of a
++ * JSON upuDataList: per UpuData a data set (type, length, value).
++ * secPacket -> type 0001 "Routing indicator update data" (the secured
++ * packet), routingId -> type 0100 "ME routing indicator update data".
++ * defaultConfNssai (type 0010) is not built: returns 501.
++ */
++static int upu_encode_list(cJSON *list, uint8_t *out, size_t size,
++        size_t *len, const char **why)
++{
++    cJSON *item = NULL;
++    size_t n = 0;
++
++    *len = 0;
++    if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) < 1) {
++        *why = "upuDataList: an array of at least one UpuData";
++        return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++    }
++    cJSON_ArrayForEach(item, list) {
++        cJSON *sp = cJSON_GetObjectItemCaseSensitive(item, "secPacket");
++        cJSON *ri = cJSON_GetObjectItemCaseSensitive(item, "routingId");
++        cJSON *nssai = cJSON_GetObjectItemCaseSensitive(item, "defaultConfNssai");
++        int fields = (sp != NULL) + (ri != NULL) + (nssai != NULL);
++
++        if (!cJSON_IsObject(item) || fields != 1) {
++            *why = "each UpuData has one of secPacket, routingId, defaultConfNssai";
++            return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++        }
++        if (nssai) {
++            *why = "defaultConfNssai update data is not built by this AUSF";
++            return OGS_SBI_HTTP_STATUS_NOT_IMPLEMENTED;
++        }
++        if (sp) {
++            int plen;
++            if (!cJSON_IsString(sp) ||
++                    (plen = ogs_base64_decoded_size(sp->valuestring)) <= 0 ||
++                    n + 3 + plen > size) {
++                *why = "secPacket: base64, the list at most 2048 octets";
++                return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++            }
++            plen = ogs_base64_decode_to_buffer(
++                    out + n + 3, size - n - 3, sp->valuestring);
++            if (plen <= 0) {
++                *why = "secPacket: not base64";
++                return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++            }
++            out[n] = 0x01;
++            out[n + 1] = (plen >> 8) & 0xff;
++            out[n + 2] = plen & 0xff;
++            n += 3 + plen;
++        } else {
++            if (!cJSON_IsString(ri) || n + 5 > size ||
++                    !upu_routing_id(ri->valuestring, out + n + 3)) {
++                *why = "routingId: 1 to 4 digits";
++                return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++            }
++            out[n] = 0x04;
++            out[n + 1] = 0x00;
++            out[n + 2] = 0x02;
++            n += 5;
++        }
++    }
++    *len = n;
++    return OGS_OK;
++}
++
++static void upu_reply(ogs_sbi_stream_t *stream, int status, cJSON *root)
++{
++    ogs_sbi_response_t *response = NULL;
++    char *json = NULL;
++
++    response = ogs_sbi_response_new();
++    ogs_assert(response);
++    response->status = status;
++    json = cJSON_PrintUnformatted(root);
++    ogs_assert(json);
++    response->http.content = ogs_strdup(json);
++    ogs_assert(response->http.content);
++    response->http.content_length = strlen(json);
++    cJSON_free(json);
++    ogs_sbi_header_set(response->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    ogs_assert(true == ogs_sbi_server_send_response(stream, response));
++}
++
++static void upu_error(ogs_sbi_stream_t *stream, int status,
++        const char *detail, const char *cause)
++{
++    ogs_assert(true == ogs_sbi_server_send_error(
++                stream, status, NULL, detail, NULL, cause));
++}
++
++void ausf_upu_handle_request(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request)
++{
++    char supi[OGS_MAX_IMSI_BCD_LEN + 16];
++    const char *p = NULL, *slash = NULL, *why = NULL;
++    ausf_ue_t *ausf_ue = NULL;
++    upu_counter_t *ctr = NULL;
++    cJSON *root = NULL, *ack = NULL, *reply = NULL;
++    uint8_t list[UPU_MAX_LIST];
++    size_t len = 0;
++    uint8_t mac[16], xmac[16], kausf_id[OGS_SHA256_DIGEST_SIZE];
++    char mac_hex[33], xmac_hex[33], counter_hex[5];
++    uint16_t counter;
++    int rv;
++
++    ogs_assert(stream);
++    ogs_assert(request);
++
++    p = strstr(request->h.uri, UPU_API_PREFIX);
++    if (!p) {
++        upu_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "Nausf_UPUProtection API version: v1", "INVALID_API");
++        return;
++    }
++    p += strlen(UPU_API_PREFIX);
++    slash = strchr(p, '/');
++    if (!slash || slash == p || (size_t)(slash - p) >= sizeof(supi) ||
++            strcmp(slash, "/ue-upu") != 0) {
++        upu_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "resource: /{supi}/ue-upu", "RESOURCE_URI_STRUCTURE_NOT_FOUND");
++        return;
++    }
++    if (strcmp(request->h.method, OGS_SBI_HTTP_METHOD_POST) != 0) {
++        upu_error(stream, OGS_SBI_HTTP_STATUS_METHOD_NOT_ALLOWED,
++                "ue-upu: POST only", NULL);
++        return;
++    }
++    memcpy(supi, p, slash - p);
++    supi[slash - p] = 0;
++
++    ausf_ue = ausf_ue_find_by_supi(supi);
++    if (!ausf_ue) {
++        ogs_warn("[%s] Nausf_UPUProtection: no KAUSF", supi);
++        upu_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "no KAUSF for this SUPI", "CONTEXT_NOT_FOUND");
++        return;
++    }
++    /*
++     * KAUSF is replaced when a (re)authentication starts and is only the
++     * UE's key once that authentication succeeded (TS 33.501 6.15.1: the
++     * latest KAUSF from a completed primary authentication). While one is
++     * ongoing or after it failed there is no usable key: 409 Conflict, the
++     * UDM may retry after the authentication completes.
++     */
++    if (ausf_ue->auth_result != OpenAPI_auth_result_AUTHENTICATION_SUCCESS) {
++        ogs_warn("[%s] Nausf_UPUProtection: authentication not completed",
++                supi);
++        upu_error(stream, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "no KAUSF from a completed authentication", NULL);
++        return;
++    }
++
++    root = request->http.content ? cJSON_Parse(request->http.content) : NULL;
++    if (!root) {
++        upu_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "body: UpuInfo (JSON)", "INVALID_MSG_FORMAT");
++        return;
++    }
++    ack = cJSON_GetObjectItemCaseSensitive(root, "upuAckInd");
++    if (!cJSON_IsBool(ack)) {
++        upu_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "upuAckInd (boolean) is mandatory", "MANDATORY_IE_MISSING");
++        cJSON_Delete(root);
++        return;
++    }
++    rv = upu_encode_list(
++            cJSON_GetObjectItemCaseSensitive(root, "upuDataList"),
++            list, sizeof(list), &len, &why);
++    if (rv != OGS_OK) {
++        upu_error(stream, rv, why,
++                rv == OGS_SBI_HTTP_STATUS_BAD_REQUEST ?
++                    "MANDATORY_IE_INCORRECT" : NULL);
++        cJSON_Delete(root);
++        return;
++    }
++
++    if (!upu_counters) {
++        upu_counters = ogs_hash_make();
++        ogs_assert(upu_counters);
++    }
++    ctr = ogs_hash_get(upu_counters, supi, strlen(supi));
++    if (!ctr) {
++        ctr = ogs_calloc(1, sizeof(*ctr));
++        ogs_assert(ctr);
++        ctr->supi = ogs_strdup(supi);
++        ogs_assert(ctr->supi);
++        ogs_hash_set(upu_counters, ctr->supi, strlen(ctr->supi), ctr);
++    }
++    ogs_sha256(ausf_ue->kausf, OGS_SHA256_DIGEST_SIZE, kausf_id);
++    if (ctr->next == 0 ||
++            memcmp(ctr->kausf_id, kausf_id, sizeof(kausf_id)) != 0) {
++        /* a new KAUSF: CounterUPU starts again at 0x0001 */
++        memcpy(ctr->kausf_id, kausf_id, sizeof(kausf_id));
++        ctr->next = 0x0001;
++    }
++    if (ctr->next == 0xffff) {
++        ogs_warn("[%s] Nausf_UPUProtection: CounterUPU about to wrap", supi);
++        upu_error(stream, OGS_SBI_HTTP_STATUS_SERVICE_UNAVAILABLE,
++                "CounterUPU about to wrap around: needs a new KAUSF",
++                "COUNTER_WRAP");
++        cJSON_Delete(root);
++        return;
++    }
++    counter = ctr->next++;
++
++    upu_mac(ausf_ue->kausf, 0x7b, list, len, counter, mac);
++    ogs_hex_to_ascii(mac, sizeof(mac), mac_hex, sizeof(mac_hex));
++    ogs_snprintf(counter_hex, sizeof(counter_hex), "%04x", counter);
++
++    reply = cJSON_CreateObject();
++    ogs_assert(reply);
++    cJSON_AddStringToObject(reply, "upuMacIausf", mac_hex);
++    cJSON_AddStringToObject(reply, "counterUpu", counter_hex);
++    if (cJSON_IsTrue(ack)) {
++        static const uint8_t ack_p0 = 0x01;
++        upu_mac(ausf_ue->kausf, 0x7c, &ack_p0, 1, counter, xmac);
++        ogs_hex_to_ascii(xmac, sizeof(xmac), xmac_hex, sizeof(xmac_hex));
++        cJSON_AddStringToObject(reply, "upuXmacIue", xmac_hex);
++    }
++    ogs_info("[%s] Nausf_UPUProtection: CounterUPU %s, list %d octets, "
++            "ack %s", supi, counter_hex, (int)len,
++            cJSON_IsTrue(ack) ? "requested" : "not requested");
++    upu_reply(stream, OGS_SBI_HTTP_STATUS_OK, reply);
++    cJSON_Delete(reply);
++    cJSON_Delete(root);
++}
+diff --git a/src/ausf/ausf-upu.h b/src/ausf/ausf-upu.h
+new file mode 100644
+index 000000000..1892ea95c
+--- /dev/null
++++ b/src/ausf/ausf-upu.h
+@@ -0,0 +1,30 @@
++/*
++ * Nausf_UPUProtection (TS 29.509 5.4, TS 33.501 6.15)
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ */
++
++#ifndef AUSF_UPU_H
++#define AUSF_UPU_H
++
++#include "context.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* a request to /nausf-upuprotection/: handled here, not by lib/sbi */
++bool ausf_upu_is_request(ogs_sbi_request_t *request);
++/* ausf_ue_remove(): the SUPI's CounterUPU goes with its KAUSF */
++void ausf_upu_ue_remove(ausf_ue_t *ausf_ue);
++/* ausf_context_final(): the CounterUPU table */
++void ausf_upu_final(void);
++void ausf_upu_handle_request(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* AUSF_UPU_H */
+diff --git a/src/ausf/context.c b/src/ausf/context.c
+index 9bff800a6..80dd6bf73 100644
+--- a/src/ausf/context.c
++++ b/src/ausf/context.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "sbi-path.h"
++#include "ausf-upu.h"
+ 
+ static ausf_context_t self;
+ 
+@@ -52,6 +53,7 @@ void ausf_context_final(void)
+     ogs_assert(context_initialized == 1);
+ 
+     ausf_ue_remove_all();
++    ausf_upu_final();
+ 
+     ogs_assert(self.suci_hash);
+     ogs_hash_destroy(self.suci_hash);
+@@ -185,6 +187,7 @@ void ausf_ue_remove(ausf_ue_t *ausf_ue)
+             ausf_ue->suci, strlen(ausf_ue->suci), ausf_ue);
+     ogs_free(ausf_ue->suci);
+ 
++    ausf_upu_ue_remove(ausf_ue);
+     if (ausf_ue->supi) {
+         ogs_hash_unset_if_owner(self.supi_hash,
+                 ausf_ue->supi, strlen(ausf_ue->supi), ausf_ue);
+diff --git a/src/ausf/meson.build b/src/ausf/meson.build
+index 2902fc352..149eaafba 100644
+--- a/src/ausf/meson.build
++++ b/src/ausf/meson.build
+@@ -28,6 +28,7 @@ libausf_sources = files('''
+ 
+     sbi-path.c
+     ausf-sm.c
++    ausf-upu.c
+ 
+     init.c
+ '''.split())
+diff --git a/src/ausf/sbi-path.c b/src/ausf/sbi-path.c
+index 326447937..7312985ec 100644
+--- a/src/ausf/sbi-path.c
++++ b/src/ausf/sbi-path.c
+@@ -33,6 +33,8 @@ int ausf_sbi_open(void)
+     ogs_sbi_nf_instance_build_default(nf_instance);
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_SCP);
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_AMF);
++    /* the UDM uses Nausf_UPUProtection */
++    ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_UDM);
+ 
+     /* Build NF service information. It will be transmitted to NRF. */
+     if (ogs_sbi_nf_service_is_available(OpenAPI_service_name_nausf_auth)) {
+@@ -44,6 +46,17 @@ int ausf_sbi_open(void)
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_AMF);
+     }
+ 
++    /* Nausf_UPUProtection (ausf-upu.c) */
++    if (ogs_sbi_nf_service_is_available(
++                OpenAPI_service_name_nausf_upuprotection)) {
++        service = ogs_sbi_nf_service_build_default(
++                    nf_instance, OpenAPI_service_name_nausf_upuprotection);
++        ogs_assert(service);
++        ogs_sbi_nf_service_add_version(
++                    service, OGS_SBI_API_V1, OGS_SBI_API_V1_0_0, NULL);
++        ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_UDM);
++    }
++
+     /* Initialize NRF NF Instance */
+     nf_instance = ogs_sbi_self()->nrf_instance;
+     if (nf_instance)

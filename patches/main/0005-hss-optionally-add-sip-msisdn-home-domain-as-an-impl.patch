@@ -1,0 +1,84 @@
+From 1ba8c434c4c902d7dd86fc9d5991e992b36b0756 Mon Sep 17 00:00:00 2001
+From: Adriaan de Haan <adriaan.dehaan@gmail.com>
+Date: Wed, 30 Dec 2026 14:38:31 +0000
+Subject: [PATCH 5/5] hss: optionally add sip:+<msisdn>@<home domain> as an
+ implicit IMPU
+
+hss_cx_associate_msisdn() adds two public identities per MSISDN to the
+IMPI's implicit set: sip:<msisdn>@<home domain> and tel:+<msisdn>.
+
+With the new option hss.e164_sip_impu (boolean, default false) it also
+adds sip:+<msisdn>@<home domain>, the global-number form of a SIP URI
+for an E.164 number (RFC 3261 19.1.6, TS 23.003 13.4). The existing two
+identities stay as they are; with the option off nothing changes.
+
+The identity is added at SAR time like the other two, so it is listed in
+the SAA User-Data and LIR finds the S-CSCF for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/open5gs/hss.yaml.in |  1 +
+ src/hss/hss-context.c       | 20 ++++++++++++++++++++
+ src/hss/hss-context.h       |  2 ++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/configs/open5gs/hss.yaml.in b/configs/open5gs/hss.yaml.in
+index 41b3eb0f2..eb21cadd8 100644
+--- a/configs/open5gs/hss.yaml.in
++++ b/configs/open5gs/hss.yaml.in
+@@ -17,3 +17,4 @@ hss:
+       - address: 127.0.0.8
+         port: 9090
+ #  sms_over_ims: "sip:smsc.mnc001.mcc001.3gppnetwork.org:7060;transport=tcp"
++#  e164_sip_impu: true   # also add sip:+<MSISDN>@<home domain> to the implicit IMPU set (default: false)
+diff --git a/src/hss/hss-context.c b/src/hss/hss-context.c
+index d562caa81..b84aa355d 100644
+--- a/src/hss/hss-context.c
++++ b/src/hss/hss-context.c
+@@ -440,6 +440,13 @@ int hss_context_parse_config(void)
+                                 return OGS_ERROR;
+                             }
+                             self.sms_over_ims = v;
++                } else if (!strcmp(hss_key, "e164_sip_impu")) {
++                    int e164_sip_impu = ogs_yaml_iter_bool(&hss_iter);
++                    if (e164_sip_impu < 0) {
++                        ogs_error("Cannot read hss.e164_sip_impu");
++                        return OGS_ERROR;
++                    }
++                    self.e164_sip_impu = e164_sip_impu;
+                 } else if (!strcmp(hss_key, "metrics")) {
+                     /* handle config in metrics library */
+                 } else
+@@ -1044,6 +1051,19 @@ void hss_cx_associate_msisdn(
+         ogs_assert(public_identity);
+         hss_cx_associate_identity(user_name, public_identity);
+         ogs_free(public_identity);
++
++        /*
++         * Optional (hss.e164_sip_impu): the same E.164 number as a SIP URI
++         * with the leading "+" (RFC 3261 19.1.6, TS 23.003 13.4), added next
++         * to the two forms above, not instead of them.
++         */
++        if (self.e164_sip_impu) {
++            public_identity = ogs_msprintf("sip:+%s@%s",
++                    ims_data->msisdn[i].bcd, home_domain);
++            ogs_assert(public_identity);
++            hss_cx_associate_identity(user_name, public_identity);
++            ogs_free(public_identity);
++        }
+     }
+ }
+ 
+diff --git a/src/hss/hss-context.h b/src/hss/hss-context.h
+index 4c0393b05..0735b7867 100644
+--- a/src/hss/hss-context.h
++++ b/src/hss/hss-context.h
+@@ -40,6 +40,8 @@ typedef struct _hss_context_t {
+     const char          *diam_conf_path;/* HSS Diameter conf path */
+     ogs_diam_config_t   *diam_config;   /* HSS Diameter config */
+     const char          *sms_over_ims;  /* SMS over IMS */
++    /* Also add sip:+<MSISDN>@<home domain> to the implicit IMPU set */
++    bool                e164_sip_impu;
+ 
+     ogs_thread_mutex_t  db_lock;
+     /* Protects Cx maps, lists, associations and replaceable strings. */

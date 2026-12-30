@@ -1,0 +1,1198 @@
+From 6bb0e0eb80f31b4e9914285eccedcfa43fdcece0 Mon Sep 17 00:00:00 2001
+From: Adriaan de Haan <adriaan.dehaan@gmail.com>
+Date: Wed, 30 Dec 2026 14:16:23 +0000
+Subject: [PATCH 3/4] udm: UE parameters update via the UDM control plane
+
+Adds the UDM side of the UE parameters update procedure (TS 23.502
+4.20.2, TS 33.501 6.15.2.1) for the routing indicator, which the USIM
+stores in EF Routing Indicator and which changes through a secured packet.
+Changes are in src/udm only.
+
+- Nspaf_SecuredPacket Provide (TS 29.544) at an SP-AF for the new routing
+  indicator -> SecuredPacket.
+- Nausf_UPUProtection at the AUSF that holds the latest KAUSF
+  (target-nf-instance-id = udm_ue->ausf_instance_id; an AUSF cached from
+  an earlier update is dropped when it is another one).
+- Nudm_SDM_Notification to the callback of the serving AMF's SDM
+  subscription to am-data (an SDM subscription now keeps its nfInstanceId
+  and the am-data URI it monitors); resourceId is that URI as the AMF
+  subscribed it. am-data change "/upuInfo" with the individual IEs
+  (upuDataList, upuRegInd, upuAckInd, upuMacIausf, counterUpu,
+  provisioningTime).
+- PUT .../nudm-sdm/v2/{supi}/am-data/upu-ack (AcknowledgeInfo):
+  UPU-MAC-IUE compared with UPU-XMAC-IUE.
+- Not 3GPP: an OAM trigger and status on the UDM's SBI address,
+  POST/GET /upu-oam/v1/{supi}, body {"routingId", "ack", "reg",
+  "tamperMac"} (tamperMac: test option that alters UPU-MAC-IAUSF).
+
+One update per SUPI at a time. Each update has a generation; answers and
+callbacks of older ones are ignored. Not done: storing an update for a UE
+that is not registered, the step 6a notification, the
+upuTransparentContainer form.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/udm/context.c      |   7 +
+ src/udm/context.h      |   2 +
+ src/udm/meson.build    |   1 +
+ src/udm/nudm-handler.c |  23 +
+ src/udm/udm-sm.c       |  22 +
+ src/udm/udm-upu.c      | 936 +++++++++++++++++++++++++++++++++++++++++
+ src/udm/udm-upu.h      |  39 ++
+ 7 files changed, 1030 insertions(+)
+ create mode 100644 src/udm/udm-upu.c
+ create mode 100644 src/udm/udm-upu.h
+
+diff --git a/src/udm/context.c b/src/udm/context.c
+index aa9279c63..7c30ac8dd 100644
+--- a/src/udm/context.c
++++ b/src/udm/context.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "sbi-path.h"
++#include "udm-upu.h"
+ 
+ static udm_context_t self;
+ 
+@@ -65,6 +66,7 @@ void udm_context_final(void)
+     ogs_assert(context_initialized == 1);
+ 
+     udm_ue_remove_all();
++    udm_upu_final();
+ 
+     ogs_assert(self.suci_hash);
+     ogs_hash_destroy(self.suci_hash);
+@@ -211,6 +213,7 @@ void udm_ue_remove(udm_ue_t *udm_ue)
+     e.udm_ue_id = udm_ue->id;
+     ogs_fsm_fini(&udm_ue->sm, &e);
+ 
++    udm_upu_ue_remove(udm_ue);
+     /* Free SBI object memory */
+     ogs_sbi_object_free(&udm_ue->sbi);
+ 
+@@ -409,6 +412,10 @@ void udm_sdm_subscription_remove(udm_sdm_subscription_t *sdm_subscription)
+ 
+     if (sdm_subscription->data_change_callback_uri)
+         ogs_free(sdm_subscription->data_change_callback_uri);
++    if (sdm_subscription->nf_instance_id)
++        ogs_free(sdm_subscription->nf_instance_id);
++    if (sdm_subscription->am_data_uri)
++        ogs_free(sdm_subscription->am_data_uri);
+ 
+     ogs_pool_free(&udm_sdm_subscription_pool, sdm_subscription);
+ }
+diff --git a/src/udm/context.h b/src/udm/context.h
+index a4f4d7b66..eeae1fe16 100644
+--- a/src/udm/context.h
++++ b/src/udm/context.h
+@@ -97,6 +97,8 @@ typedef struct udm_sdm_subscription_s {
+ 
+     char *id;
+     char *data_change_callback_uri;
++    char *nf_instance_id;           /* SdmSubscription.nfInstanceId */
++    char *am_data_uri;              /* the monitored am-data resource URI */
+ 
+     udm_ue_t *udm_ue;
+ } udm_sdm_subscription_t;
+diff --git a/src/udm/meson.build b/src/udm/meson.build
+index 48e786550..f51313827 100644
+--- a/src/udm/meson.build
++++ b/src/udm/meson.build
+@@ -29,6 +29,7 @@ libudm_sources = files('''
+ 
+     sbi-path.c
+     udm-sm.c
++    udm-upu.c
+ 
+     init.c
+ '''.split())
+diff --git a/src/udm/nudm-handler.c b/src/udm/nudm-handler.c
+index eae91283d..51e2d12f3 100644
+--- a/src/udm/nudm-handler.c
++++ b/src/udm/nudm-handler.c
+@@ -660,6 +660,18 @@ bool udm_nudm_sdm_handle_subscription_provisioned(
+     return true;
+ }
+ 
++/* a monitored resource URI (absolute URI or absolute-path reference) that
++ * names .../{supi}/am-data */
++static bool sdm_uri_is_am_data(const char *uri)
++{
++    const char *q = strchr(uri, '?');
++    size_t n = q ? (size_t)(q - uri) : strlen(uri);
++    size_t m = strlen("/" OGS_SBI_RESOURCE_NAME_AM_DATA);
++
++    return n >= m &&
++        memcmp(uri + n - m, "/" OGS_SBI_RESOURCE_NAME_AM_DATA, m) == 0;
++}
++
+ bool udm_nudm_sdm_handle_subscription_create(
+     udm_ue_t *udm_ue, ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg)
+ {
+@@ -671,6 +683,7 @@ bool udm_nudm_sdm_handle_subscription_create(
+     OpenAPI_sdm_subscription_t *SDMSubscription = NULL;
+ 
+     udm_sdm_subscription_t *sdm_subscription = NULL;
++    OpenAPI_lnode_t *node = NULL;
+     
+     ogs_assert(udm_ue);
+     ogs_assert(stream);
+@@ -723,6 +736,16 @@ bool udm_nudm_sdm_handle_subscription_create(
+ 
+     sdm_subscription->data_change_callback_uri =
+         ogs_strdup(SDMSubscription->callback_reference);
++    sdm_subscription->nf_instance_id =
++        ogs_strdup(SDMSubscription->nf_instance_id);
++    ogs_assert(sdm_subscription->nf_instance_id);
++    OpenAPI_list_for_each(SDMSubscription->monitored_resource_uris, node) {
++        if (node->data && sdm_uri_is_am_data(node->data)) {
++            sdm_subscription->am_data_uri = ogs_strdup(node->data);
++            ogs_assert(sdm_subscription->am_data_uri);
++            break;
++        }
++    }
+ 
+     server = ogs_sbi_server_from_stream(stream);
+     ogs_assert(server);
+diff --git a/src/udm/udm-sm.c b/src/udm/udm-sm.c
+index f6744f2f4..bf31578ea 100644
+--- a/src/udm/udm-sm.c
++++ b/src/udm/udm-sm.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "sbi-path.h"
++#include "udm-upu.h"
+ #include "nnrf-handler.h"
+ 
+ void udm_state_initial(ogs_fsm_t *s, udm_event_t *e)
+@@ -83,6 +84,12 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+             break;
+         }
+ 
++        /* UE parameters update (no lib/sbi support) */
++        if (udm_upu_is_request(request)) {
++            udm_upu_handle_request(stream, request);
++            break;
++        }
++
+         rv = ogs_sbi_parse_request(&message, request);
+         if (rv != OGS_OK) {
+             /* 'message' buffer is released in ogs_sbi_parse_request() */
+@@ -286,6 +293,15 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+ 
+         response = e->h.sbi.response;
+         ogs_assert(response);
++
++        /* Nspaf / Nausf_UPUProtection answers */
++        if (udm_upu_is_response(response)) {
++            udm_upu_handle_response(response,
++                    OGS_POINTER_TO_UINT(e->h.sbi.data));
++            ogs_sbi_response_free(response);
++            break;
++        }
++
+         rv = ogs_sbi_parse_response(&message, response);
+         if (rv != OGS_OK) {
+             ogs_error("cannot parse HTTP response");
+@@ -645,6 +661,12 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+                 break;
+             }
+ 
++            /* no associated stream */
++            if (udm_upu_is_xact(sbi_xact)) {
++                udm_upu_handle_timeout(sbi_xact);
++                break;
++            }
++
+             ogs_assert(sbi_xact->assoc_stream_id >= OGS_MIN_POOL_ID &&
+                     sbi_xact->assoc_stream_id <= OGS_MAX_POOL_ID);
+             stream = ogs_sbi_stream_find_by_id(sbi_xact->assoc_stream_id);
+diff --git a/src/udm/udm-upu.c b/src/udm/udm-upu.c
+new file mode 100644
+index 000000000..7a880ef3f
+--- /dev/null
++++ b/src/udm/udm-upu.c
+@@ -0,0 +1,936 @@
++/*
++ * UE parameters update via the UDM control plane
++ * (TS 23.502 4.20.2, TS 33.501 6.15.2.1), UDM side, for the routing
++ * indicator: the USIM's EF Routing Indicator changes through a secured
++ * packet, with no SMS.
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ *
++ *  1. trigger (OAM endpoint, not 3GPP, see below)
++ *  2. Nspaf_SecuredPacket Provide (TS 29.544) -> SecuredPacket
++ *  3. Nausf_UPUProtection (TS 29.509 5.4) at the AUSF that holds the latest
++ *     KAUSF (udm_ue->ausf_instance_id) -> UPU-MAC-IAUSF, CounterUPU,
++ *     UPU-XMAC-IUE
++ *  4. Nudm_SDM_Notification to the AMF's SDM subscription callback: a
++ *     ModificationNotification with the am-data change "/upuInfo" carrying
++ *     the individual IEs (upuTransparentContainer only goes to an AMF that
++ *     supports it, which Open5GS's does not advertise)
++ *  9. Nudm_SDM_Info upu-ack (PUT .../{supi}/am-data/upu-ack, TS 29.503
++ *     6.1.3.x AcknowledgeInfo): UPU-MAC-IUE compared with UPU-XMAC-IUE
++ *
++ * Not 3GPP: the UDM's OAM trigger and status, on its SBI address
++ *   POST /upu-oam/v1/{supi}  {"routingId":"1234","ack":true,"reg":false,
++ *                                   "tamperMac":false}
++ *        -> 200 status once the AMF answered the notification (or an error)
++ *   GET  /upu-oam/v1/{supi}  -> 200 status of the last UPU of the SUPI
++ * "tamperMac" flips one bit of UPU-MAC-IAUSF before step 4 (fault
++ * injection, to test the UE's integrity check). The endpoint has no
++ * authorization of its own: keep the UDM's SBI address on a trusted network.
++ *
++ * Not done: a UPU for a UE that is not registered is
++ * refused, not stored for its next registration; the step 6a notification
++ * of the new routing indicator to the AMF; the upuTransparentContainer form.
++ */
++
++#include <ctype.h>
++
++#include "udm-upu.h"
++#include "sbi-path.h"
++
++#define OAM_API_PREFIX "/upu-oam/v1/"
++#define SPAF_SERVICE "nspaf-secured-packet"
++#define AUSF_SERVICE "nausf-upuprotection"
++#define UPU_ACK_SUFFIX "/am-data/upu-ack"
++
++typedef enum {
++    UPU_IDLE = 0,
++    UPU_SPAF,          /* waiting for the SP-AF */
++    UPU_AUSF,          /* waiting for the AUSF */
++    UPU_NOTIFY,        /* waiting for the AMF's answer to the notification */
++    UPU_WAIT_ACK,      /* notified, waiting for the UE's acknowledgement */
++    UPU_DONE,          /* notified (no ack asked), or ack received */
++    UPU_FAILED,
++} upu_stage_e;
++
++static const char *stage_name[] = {
++    "idle", "spaf", "ausf", "notify", "wait-ack", "done", "failed" };
++
++typedef struct udm_upu_s {
++    char *supi;
++    char *routing_id;
++    bool ack, reg, tamper;
++    upu_stage_e stage;
++    char *sec_packet;              /* base64, from the SP-AF */
++    char mac_iausf[33];
++    char counter[5];
++    char xmac_iue[33];
++    char *provisioning_time;
++    char *error;                   /* why it failed */
++    char *ack_result;              /* verified | mismatch | ue-not-reachable */
++    ogs_pool_id_t stream_id;       /* the trigger, answered after step 4 */
++    ogs_time_t started;
++    uint32_t gen;                  /* this update; answers, timeouts and
++                                    * callbacks of older ones are ignored */
++    bool mismatch_seen;            /* an ack whose MAC did not verify came */
++} udm_upu_t;
++
++/* One update per SUPI at a time. lib/sbi can drop a transaction on a
++ * transport failure without an event: an update still in steps 2-4 after
++ * UPU_STALE no longer blocks a new one. An update waiting for the UE's ack
++ * blocks a new one until UPU_ACK_WAIT after its trigger, then it is failed
++ * ("timeout", or "mismatch" when only acks that did not verify came). An
++ * ack whose UPU-MAC-IUE does not verify does not end the wait: the AMF keeps
++ * one provisioningTime per SUPI, so a late ack of an expired update is sent
++ * with the newer update's time and must not fail it. */
++#define UPU_STALE ogs_time_from_sec(15)
++#define UPU_ACK_WAIT ogs_time_from_sec(20)
++
++static uint32_t upu_last_gen;
++
++/* the data of the notification's callback */
++typedef struct upu_cb_s {
++    char *supi;
++    uint32_t gen;
++} upu_cb_t;
++
++static ogs_hash_t *upu_hash;       /* SUPI -> udm_upu_t */
++
++static void upu_set(char **field, const char *value)
++{
++    if (*field)
++        ogs_free(*field);
++    *field = value ? ogs_strdup(value) : NULL;
++}
++
++static udm_upu_t *upu_find(const char *supi)
++{
++    return upu_hash ? ogs_hash_get(upu_hash, supi, strlen(supi)) : NULL;
++}
++
++static udm_upu_t *upu_get(const char *supi)
++{
++    udm_upu_t *upu = upu_find(supi);
++
++    if (upu)
++        return upu;
++    if (!upu_hash) {
++        upu_hash = ogs_hash_make();
++        ogs_assert(upu_hash);
++    }
++    upu = ogs_calloc(1, sizeof(*upu));
++    ogs_assert(upu);
++    upu->supi = ogs_strdup(supi);
++    ogs_assert(upu->supi);
++    ogs_hash_set(upu_hash, upu->supi, strlen(upu->supi), upu);
++    return upu;
++}
++
++void udm_upu_final(void)
++{
++    ogs_hash_index_t *hi = NULL;
++
++    if (!upu_hash)
++        return;
++    for (hi = ogs_hash_first(upu_hash); hi; hi = ogs_hash_next(hi)) {
++        udm_upu_t *upu = ogs_hash_this_val(hi);
++
++        upu_set(&upu->routing_id, NULL);
++        upu_set(&upu->sec_packet, NULL);
++        upu_set(&upu->provisioning_time, NULL);
++        upu_set(&upu->error, NULL);
++        upu_set(&upu->ack_result, NULL);
++        ogs_free(upu->supi);    /* the key: the table is not used again */
++        ogs_free(upu);
++    }
++    ogs_hash_destroy(upu_hash);
++    upu_hash = NULL;
++}
++
++static cJSON *upu_status_json(udm_upu_t *upu)
++{
++    cJSON *o = cJSON_CreateObject();
++
++    ogs_assert(o);
++    cJSON_AddStringToObject(o, "supi", upu->supi);
++    cJSON_AddStringToObject(o, "stage", stage_name[upu->stage]);
++    if (upu->routing_id)
++        cJSON_AddStringToObject(o, "routingId", upu->routing_id);
++    cJSON_AddBoolToObject(o, "ack", upu->ack);
++    cJSON_AddBoolToObject(o, "reg", upu->reg);
++    if (upu->tamper)
++        cJSON_AddBoolToObject(o, "tamperMac", true);
++    if (upu->counter[0])
++        cJSON_AddStringToObject(o, "counterUpu", upu->counter);
++    if (upu->provisioning_time)
++        cJSON_AddStringToObject(o, "provisioningTime", upu->provisioning_time);
++    if (upu->ack_result)
++        cJSON_AddStringToObject(o, "ackResult", upu->ack_result);
++    if (upu->error)
++        cJSON_AddStringToObject(o, "error", upu->error);
++    return o;
++}
++
++static void upu_send_json(ogs_sbi_stream_t *stream, int status, cJSON *root)
++{
++    ogs_sbi_response_t *response = NULL;
++    char *json = NULL;
++
++    response = ogs_sbi_response_new();
++    ogs_assert(response);
++    response->status = status;
++    if (root) {
++        json = cJSON_PrintUnformatted(root);
++        ogs_assert(json);
++        response->http.content = ogs_strdup(json);
++        ogs_assert(response->http.content);
++        response->http.content_length = strlen(json);
++        cJSON_free(json);
++        ogs_sbi_header_set(response->http.headers,
++                OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    }
++    ogs_assert(true == ogs_sbi_server_send_response(stream, response));
++}
++
++static void upu_send_error(ogs_sbi_stream_t *stream, int status,
++        const char *detail, const char *cause)
++{
++    ogs_assert(true == ogs_sbi_server_send_error(
++                stream, status, NULL, detail, NULL, cause));
++}
++
++/* answer the trigger, if it still waits */
++static void upu_answer_trigger(udm_upu_t *upu, int status)
++{
++    ogs_sbi_stream_t *stream = NULL;
++    cJSON *o = NULL;
++
++    if (upu->stream_id < OGS_MIN_POOL_ID || upu->stream_id > OGS_MAX_POOL_ID)
++        return;
++    stream = ogs_sbi_stream_find_by_id(upu->stream_id);
++    upu->stream_id = OGS_INVALID_POOL_ID;
++    if (!stream)
++        return;
++    o = upu_status_json(upu);
++    upu_send_json(stream, status, o);
++    cJSON_Delete(o);
++}
++
++static void upu_expire(udm_upu_t *upu)
++{
++    if (upu->stage == UPU_WAIT_ACK &&
++            ogs_time_now() - upu->started >= UPU_ACK_WAIT) {
++        upu->stage = UPU_FAILED;
++        upu_set(&upu->ack_result, upu->mismatch_seen ? "mismatch" : "timeout");
++        upu_set(&upu->error, upu->mismatch_seen ?
++                "UPU-MAC-IUE did not match UPU-XMAC-IUE within 20 s" :
++                "no acknowledgement within 20 s");
++        ogs_warn("[%s] UPU: %s", upu->supi, upu->error);
++    }
++}
++
++static void upu_fail(udm_upu_t *upu, int status, const char *why)
++{
++    upu->stage = UPU_FAILED;
++    upu_set(&upu->error, why);
++    ogs_warn("[%s] UPU failed: %s", upu->supi, why);
++    upu_answer_trigger(upu, status);
++}
++
++/*********************************************************************
++ * 2. Nspaf_SecuredPacket Provide, 3. Nausf_UPUProtection
++ *********************************************************************/
++
++static ogs_sbi_request_t *upu_request(const char *service,
++        const char *supi, const char *operation, cJSON *body)
++{
++    ogs_sbi_message_t message;
++    ogs_sbi_request_t *request = NULL;
++    char *json = NULL;
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)OGS_SBI_HTTP_METHOD_POST;
++    message.h.service.name = (char *)service;
++    message.h.api.version = (char *)OGS_SBI_API_V1;
++    message.h.resource.component[0] = (char *)supi;
++    message.h.resource.component[1] = (char *)operation;
++    request = ogs_sbi_build_request(&message);
++    if (!request)
++        return NULL;
++    json = cJSON_PrintUnformatted(body);
++    ogs_assert(json);
++    request->http.content = ogs_strdup(json);
++    ogs_assert(request->http.content);
++    request->http.content_length = strlen(json);
++    cJSON_free(json);
++    ogs_sbi_header_set(request->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    return request;
++}
++
++/* TS 29.544 UiccConfigurationParameter */
++static ogs_sbi_request_t *upu_build_spaf(udm_ue_t *udm_ue, void *data)
++{
++    udm_upu_t *upu = upu_find(udm_ue->supi);
++    ogs_sbi_request_t *request = NULL;
++    cJSON *body = NULL;
++
++    if (!upu || !upu->routing_id)
++        return NULL;
++    body = cJSON_CreateObject();
++    ogs_assert(body);
++    cJSON_AddStringToObject(body, "routingId", upu->routing_id);
++    request = upu_request(SPAF_SERVICE, udm_ue->supi,
++            "provide-secured-packet", body);
++    cJSON_Delete(body);
++    return request;
++}
++
++/* TS 29.509 UpuInfo */
++static ogs_sbi_request_t *upu_build_ausf(udm_ue_t *udm_ue, void *data)
++{
++    udm_upu_t *upu = upu_find(udm_ue->supi);
++    ogs_sbi_request_t *request = NULL;
++    cJSON *body = NULL, *list = NULL, *item = NULL;
++    char header[3];
++
++    if (!upu || !upu->sec_packet)
++        return NULL;
++    body = cJSON_CreateObject();
++    ogs_assert(body);
++    list = cJSON_AddArrayToObject(body, "upuDataList");
++    item = cJSON_CreateObject();
++    cJSON_AddStringToObject(item, "secPacket", upu->sec_packet);
++    cJSON_AddItemToArray(list, item);
++    /* UPU header (TS 24.501 9.11.3.53A octet 4): UPU data type 0, ACK, REG */
++    ogs_snprintf(header, sizeof(header), "%02x",
++            (upu->ack ? 0x02 : 0) | (upu->reg ? 0x04 : 0));
++    cJSON_AddStringToObject(body, "upuHeader", header);
++    cJSON_AddBoolToObject(body, "upuAckInd", upu->ack);
++    request = upu_request(AUSF_SERVICE, udm_ue->supi, "ue-upu", body);
++    cJSON_Delete(body);
++    return request;
++}
++
++static int upu_send(udm_ue_t *udm_ue, udm_upu_t *upu,
++        OpenAPI_service_name_e service, const char *target_instance,
++        ogs_sbi_request_t *(*build)(udm_ue_t *udm_ue, void *data))
++{
++    ogs_sbi_discovery_option_t *opt = NULL;
++    ogs_sbi_xact_t *xact = NULL;
++
++    if (target_instance) {
++        /*
++         * ogs_sbi_discover_and_send() takes the instance cached for this
++         * service before it looks at target-nf-instance-id: an AUSF cached
++         * by an earlier UPU is not the one that holds the latest KAUSF once
++         * the UE authenticated through another AUSF. Drop it.
++         */
++        char **cached = &udm_ue->sbi.service_name_array[service].nf_instance_id;
++
++        if (*cached && strcmp(*cached, target_instance) != 0) {
++            ogs_info("[%s] UPU: %s instance %s replaced by %s", udm_ue->supi,
++                    OpenAPI_service_name_ToString(service), *cached,
++                    target_instance);
++            ogs_free(*cached);
++            *cached = NULL;
++        }
++        opt = ogs_sbi_discovery_option_new();
++        ogs_assert(opt);
++        ogs_sbi_discovery_option_set_target_nf_instance_id(
++                opt, (char *)target_instance);
++    }
++    /* no associated stream: udm_upu_handle_timeout() answers the trigger */
++    xact = ogs_sbi_xact_add(udm_ue->id, &udm_ue->sbi, service, opt,
++            (ogs_sbi_build_f)build, udm_ue, NULL);
++    if (!xact) {
++        ogs_error("[%s] UPU: %s xact failed", udm_ue->supi,
++                OpenAPI_service_name_ToString(service));
++        return OGS_ERROR;
++    }
++    if (ogs_sbi_discover_and_send(xact) != OGS_OK) {
++        ogs_error("[%s] UPU: %s not sent", udm_ue->supi,
++                OpenAPI_service_name_ToString(service));
++        ogs_sbi_xact_remove(xact);
++        return OGS_ERROR;
++    }
++    xact->state = (int)upu->gen;    /* unused by lib/sbi for these services */
++    return OGS_OK;
++}
++
++/*********************************************************************
++ * 4. Nudm_SDM_Notification (TS 29.503 6.1.5.2) to the AMF
++ *********************************************************************/
++
++static void upu_cb_free(upu_cb_t *cb)
++{
++    ogs_free(cb->supi);
++    ogs_free(cb);
++}
++
++static int upu_notify_cb(int status, ogs_sbi_response_t *response, void *data)
++{
++    upu_cb_t *cb = data;
++    udm_upu_t *upu = upu_find(cb->supi);
++    int http = response ? response->status : 0;
++
++    if (response)
++        ogs_sbi_response_free(response);
++    if (!upu || upu->gen != cb->gen) {
++        upu_cb_free(cb);
++        return OGS_OK;
++    }
++    if (upu->stage != UPU_NOTIFY) {
++        /* the upu-ack came first (the UE's, or ueNotReachable from the AMF):
++         * its result stands */
++        upu_answer_trigger(upu, OGS_SBI_HTTP_STATUS_OK);
++        upu_cb_free(cb);
++        return OGS_OK;
++    }
++    if (status != OGS_OK || (http != OGS_SBI_HTTP_STATUS_NO_CONTENT &&
++                http != OGS_SBI_HTTP_STATUS_OK)) {
++        char why[64];
++        ogs_snprintf(why, sizeof(why), "AMF answered the notification %d", http);
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT, why);
++        upu_cb_free(cb);
++        return OGS_OK;
++    }
++    upu->stage = upu->ack ? UPU_WAIT_ACK : UPU_DONE;
++    ogs_info("[%s] UPU: AMF notified (CounterUPU %s), %s", cb->supi,
++            upu->counter, upu->ack ? "waiting for the UE's ack" : "done");
++    upu_answer_trigger(upu, OGS_SBI_HTTP_STATUS_OK);
++    upu_cb_free(cb);
++    return OGS_OK;
++}
++
++static bool upu_notify(udm_ue_t *udm_ue, udm_upu_t *upu)
++{
++    udm_sdm_subscription_t *sub = NULL;
++    ogs_sbi_client_t *client = NULL;
++    OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
++    char *fqdn = NULL, *json = NULL;
++    upu_cb_t *cb = NULL;
++    uint16_t fqdn_port = 0;
++    ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
++    ogs_sbi_message_t message;
++    ogs_sbi_request_t *request = NULL;
++    cJSON *root, *items, *item, *changes, *change, *info, *list, *data;
++
++    /* the serving AMF's subscription to am-data (SMFs and an old AMF
++     * during relocation also subscribe) */
++    if (!udm_ue->amf_instance_id) {
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "no serving AMF (UE not registered at an AMF)");
++        return false;
++    }
++    ogs_list_for_each(&udm_ue->sdm_subscription_list, sub) {
++        if (sub->data_change_callback_uri && sub->am_data_uri &&
++                sub->nf_instance_id &&
++                strcmp(sub->nf_instance_id, udm_ue->amf_instance_id) == 0)
++            break;
++    }
++    if (!sub) {
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "the serving AMF has no SDM subscription to am-data");
++        return false;
++    }
++    if (ogs_sbi_getaddr_from_uri(&scheme, &fqdn, &fqdn_port, &addr, &addr6,
++                sub->data_change_callback_uri) == false ||
++            scheme == OpenAPI_uri_scheme_NULL) {
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "bad callbackReference");
++        return false;
++    }
++    client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
++    if (!client)
++        client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
++    ogs_free(fqdn);
++    ogs_freeaddrinfo(addr);
++    ogs_freeaddrinfo(addr6);
++    if (!client) {
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "no client for the callback");
++        return false;
++    }
++
++    upu_set(&upu->provisioning_time, NULL);
++    upu->provisioning_time = ogs_sbi_gmtime_string(ogs_time_now());
++    ogs_assert(upu->provisioning_time);
++
++    /* ModificationNotification: am-data changed, "/upuInfo" (TS 29.503
++     * AccessAndMobilitySubscriptionData.upuInfo, UpuInfo with the IEs) */
++    root = cJSON_CreateObject();
++    items = cJSON_AddArrayToObject(root, "notifyItems");
++    item = cJSON_CreateObject();
++    /* NotifyItem.resourceId: the monitored resource as the AMF subscribed
++     * it ({supi}/am-data from the Open5GS 2.8.0 AMF) */
++    cJSON_AddStringToObject(item, "resourceId", sub->am_data_uri);
++    changes = cJSON_AddArrayToObject(item, "changes");
++    change = cJSON_CreateObject();
++    cJSON_AddStringToObject(change, "op", "REPLACE");
++    cJSON_AddStringToObject(change, "path", "/upuInfo");
++    info = cJSON_CreateObject();
++    list = cJSON_AddArrayToObject(info, "upuDataList");
++    data = cJSON_CreateObject();
++    cJSON_AddStringToObject(data, "secPacket", upu->sec_packet);
++    cJSON_AddItemToArray(list, data);
++    cJSON_AddBoolToObject(info, "upuRegInd", upu->reg);
++    cJSON_AddBoolToObject(info, "upuAckInd", upu->ack);
++    cJSON_AddStringToObject(info, "upuMacIausf", upu->mac_iausf);
++    cJSON_AddStringToObject(info, "counterUpu", upu->counter);
++    cJSON_AddStringToObject(info, "provisioningTime", upu->provisioning_time);
++    cJSON_AddItemToObject(change, "newValue", info);
++    cJSON_AddItemToArray(changes, change);
++    cJSON_AddItemToArray(items, item);
++    json = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++    ogs_assert(json);
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)OGS_SBI_HTTP_METHOD_POST;
++    message.h.uri = sub->data_change_callback_uri;
++    request = ogs_sbi_build_request(&message);
++    ogs_assert(request);
++    request->http.content = ogs_strdup(json);
++    ogs_assert(request->http.content);
++    request->http.content_length = strlen(json);
++    cJSON_free(json);
++    ogs_sbi_header_set(request->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++
++    upu->stage = UPU_NOTIFY;
++    cb = ogs_calloc(1, sizeof(*cb));
++    ogs_assert(cb);
++    cb->supi = ogs_strdup(udm_ue->supi);
++    ogs_assert(cb->supi);
++    cb->gen = upu->gen;
++    if (ogs_sbi_send_request_to_client(client, upu_notify_cb, request,
++                cb) != true) {
++        upu_cb_free(cb);
++        ogs_sbi_request_free(request);
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "notification not sent");
++        return false;
++    }
++    ogs_sbi_request_free(request);
++    ogs_info("[%s] UPU: Nudm_SDM_Notification upuInfo -> %s", udm_ue->supi,
++            sub->data_change_callback_uri);
++    return true;
++}
++
++/*********************************************************************
++ * responses of the SP-AF and the AUSF
++ *********************************************************************/
++
++bool udm_upu_is_response(ogs_sbi_response_t *response)
++{
++    return response && response->h.uri &&
++        (strstr(response->h.uri, "/" SPAF_SERVICE "/") ||
++         strstr(response->h.uri, "/" AUSF_SERVICE "/"));
++}
++
++static bool upu_hex(cJSON *o, const char *name, char *out, size_t len)
++{
++    cJSON *v = cJSON_GetObjectItemCaseSensitive(o, name);
++    size_t i;
++
++    if (!cJSON_IsString(v) || strlen(v->valuestring) != len - 1)
++        return false;
++    for (i = 0; i < len - 1; i++) {
++        if (!isxdigit((unsigned char)v->valuestring[i]))
++            return false;
++        out[i] = tolower((unsigned char)v->valuestring[i]);
++    }
++    out[len - 1] = 0;
++    return true;
++}
++
++static void upu_spaf_answer(udm_ue_t *udm_ue, udm_upu_t *upu,
++        ogs_sbi_response_t *response)
++{
++    cJSON *root = NULL;
++    char why[96];
++
++    if (response->status != OGS_SBI_HTTP_STATUS_OK) {
++        ogs_snprintf(why, sizeof(why), "SP-AF answered %d", response->status);
++        upu_fail(upu, response->status >= 400 && response->status < 600 ?
++                response->status : OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                why);
++        return;
++    }
++    /* SecuredPacket: a JSON string, base64 */
++    root = response->http.content ? cJSON_Parse(response->http.content) : NULL;
++    if (!cJSON_IsString(root) || !root->valuestring[0]) {
++        cJSON_Delete(root);
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "SP-AF answer is not a SecuredPacket");
++        return;
++    }
++    upu_set(&upu->sec_packet, root->valuestring);
++    cJSON_Delete(root);
++    ogs_info("[%s] UPU: secured packet from the SP-AF (%d base64 chars)",
++            upu->supi, (int)strlen(upu->sec_packet));
++
++    if (!udm_ue->ausf_instance_id) {
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "no AUSF instance (UE not authenticated)");
++        return;
++    }
++    upu->stage = UPU_AUSF;
++    if (upu_send(udm_ue, upu, OpenAPI_service_name_nausf_upuprotection,
++                udm_ue->ausf_instance_id, upu_build_ausf) != OGS_OK)
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "Nausf_UPUProtection not sent");
++}
++
++static void upu_ausf_answer(udm_ue_t *udm_ue, udm_upu_t *upu,
++        ogs_sbi_response_t *response)
++{
++    cJSON *root = NULL;
++    char why[96];
++
++    if (response->status != OGS_SBI_HTTP_STATUS_OK) {
++        ogs_snprintf(why, sizeof(why), "AUSF answered %d", response->status);
++        upu_fail(upu, response->status >= 400 && response->status < 600 ?
++                response->status : OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                why);
++        return;
++    }
++    root = response->http.content ? cJSON_Parse(response->http.content) : NULL;
++    if (!root || !upu_hex(root, "upuMacIausf", upu->mac_iausf, 33) ||
++            !upu_hex(root, "counterUpu", upu->counter, 5) ||
++            (upu->ack && !upu_hex(root, "upuXmacIue", upu->xmac_iue, 33))) {
++        cJSON_Delete(root);
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "AUSF answer is not a UpuSecurityInfo");
++        return;
++    }
++    cJSON_Delete(root);
++    if (upu->tamper) {
++        /* test option "tamperMac": one bit of UPU-MAC-IAUSF flipped */
++        upu->mac_iausf[31] = upu->mac_iausf[31] == '0' ? '1' : '0';
++        ogs_warn("[%s] UPU: tamperMac set, UPU-MAC-IAUSF altered",
++                upu->supi);
++    }
++    ogs_info("[%s] UPU: Nausf_UPUProtection CounterUPU %s", upu->supi,
++            upu->counter);
++    upu_notify(udm_ue, upu);
++}
++
++void udm_upu_handle_response(ogs_sbi_response_t *response,
++        ogs_pool_id_t xact_id)
++{
++    ogs_sbi_xact_t *xact = NULL;
++    udm_ue_t *udm_ue = NULL;
++    udm_upu_t *upu = NULL;
++    OpenAPI_service_name_e service;
++    uint32_t gen;
++
++    if (xact_id < OGS_MIN_POOL_ID || xact_id > OGS_MAX_POOL_ID) {
++        ogs_error("UPU response without transaction");
++        return;
++    }
++    xact = ogs_sbi_xact_find_by_id(xact_id);
++    if (!xact) {
++        ogs_warn("UPU transaction already removed [%d]", xact_id);
++        return;
++    }
++    service = xact->service_name;
++    gen = (uint32_t)xact->state;
++    udm_ue = udm_ue_find_by_id(xact->sbi_object_id);
++    /* udm_upu_ue_remove() drops these transactions with their UE */
++    ogs_sbi_xact_remove(xact);
++    if (!udm_ue) {
++        ogs_warn("UPU response for a removed UE");
++        return;
++    }
++    upu = upu_find(udm_ue->supi);
++    if (!upu)
++        return;
++    if (gen != upu->gen)
++        ogs_warn("[%s] UPU: %s answer %d of an earlier update ignored",
++                udm_ue->supi, OpenAPI_service_name_ToString(service),
++                response->status);
++    else if (service == OpenAPI_service_name_nspaf_secured_packet &&
++            upu->stage == UPU_SPAF)
++        upu_spaf_answer(udm_ue, upu, response);
++    else if (service == OpenAPI_service_name_nausf_upuprotection &&
++            upu->stage == UPU_AUSF)
++        upu_ausf_answer(udm_ue, upu, response);
++    else
++        ogs_warn("[%s] UPU: late %s answer %d ignored", udm_ue->supi,
++                OpenAPI_service_name_ToString(service), response->status);
++}
++
++bool udm_upu_is_xact(ogs_sbi_xact_t *xact)
++{
++    return xact &&
++        (xact->service_name == OpenAPI_service_name_nspaf_secured_packet ||
++         xact->service_name == OpenAPI_service_name_nausf_upuprotection);
++}
++
++/*
++ * udm_ue_remove() frees the UE's SBI object with the transactions still on
++ * it, and ogs_sbi_xact_remove() unlinks through that object: drop the UPU
++ * transactions while the UE exists, a late answer or timeout then finds no
++ * transaction.
++ */
++void udm_upu_ue_remove(udm_ue_t *udm_ue)
++{
++    ogs_sbi_xact_t *xact = NULL, *next_xact = NULL;
++
++    ogs_assert(udm_ue);
++    ogs_list_for_each_safe(&udm_ue->sbi.xact_list, next_xact, xact) {
++        if (udm_upu_is_xact(xact))
++            ogs_sbi_xact_remove(xact);
++    }
++}
++
++void udm_upu_handle_timeout(ogs_sbi_xact_t *xact)
++{
++    udm_ue_t *udm_ue = udm_ue_find_by_id(xact->sbi_object_id);
++    OpenAPI_service_name_e service = xact->service_name;
++    uint32_t gen = (uint32_t)xact->state;
++    udm_upu_t *upu = NULL;
++
++    /* udm_upu_ue_remove() drops these transactions with their UE */
++    ogs_sbi_xact_remove(xact);
++    if (!udm_ue || !(upu = upu_find(udm_ue->supi)) || gen != upu->gen)
++        return;
++    if ((service == OpenAPI_service_name_nspaf_secured_packet &&
++                upu->stage == UPU_SPAF) ||
++            (service == OpenAPI_service_name_nausf_upuprotection &&
++                upu->stage == UPU_AUSF))
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT,
++                service == OpenAPI_service_name_nspaf_secured_packet ?
++                    "SP-AF did not answer" : "AUSF did not answer");
++}
++
++/*********************************************************************
++ * requests: the OAM trigger/status, and the upu-ack
++ *********************************************************************/
++
++bool udm_upu_is_request(ogs_sbi_request_t *request)
++{
++    const char *q = NULL;
++    size_t n;
++
++    if (!request || !request->h.uri)
++        return false;
++    if (strstr(request->h.uri, OAM_API_PREFIX))
++        return true;
++    q = strchr(request->h.uri, '?');
++    n = q ? (size_t)(q - request->h.uri) : strlen(request->h.uri);
++    return strstr(request->h.uri, "/nudm-sdm/") &&
++        n > strlen(UPU_ACK_SUFFIX) &&
++        memcmp(request->h.uri + n - strlen(UPU_ACK_SUFFIX),
++                UPU_ACK_SUFFIX, strlen(UPU_ACK_SUFFIX)) == 0;
++}
++
++static void upu_trigger(ogs_sbi_stream_t *stream, const char *supi,
++        ogs_sbi_request_t *request)
++{
++    udm_ue_t *udm_ue = NULL;
++    udm_upu_t *upu = NULL;
++    cJSON *root = NULL, *ri, *ack, *reg, *tamper;
++    size_t i;
++
++    root = request->http.content ? cJSON_Parse(request->http.content) : NULL;
++    ri = cJSON_GetObjectItemCaseSensitive(root, "routingId");
++    ack = cJSON_GetObjectItemCaseSensitive(root, "ack");
++    reg = cJSON_GetObjectItemCaseSensitive(root, "reg");
++    tamper = cJSON_GetObjectItemCaseSensitive(root, "tamperMac");
++    if (!cJSON_IsObject(root) || !cJSON_IsString(ri) ||
++            strlen(ri->valuestring) < 1 || strlen(ri->valuestring) > 4 ||
++            (ack && !cJSON_IsBool(ack)) || (reg && !cJSON_IsBool(reg)) ||
++            (tamper && !cJSON_IsBool(tamper))) {
++        cJSON_Delete(root);
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "body: {routingId: 1-4 digits, ack, reg, tamperMac: booleans}",
++                "INVALID_MSG_FORMAT");
++        return;
++    }
++    for (i = 0; i < strlen(ri->valuestring); i++) {
++        if (!isdigit((unsigned char)ri->valuestring[i])) {
++            cJSON_Delete(root);
++            upu_send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "routingId: 1 to 4 digits", "INVALID_MSG_FORMAT");
++            return;
++        }
++    }
++
++    udm_ue = udm_ue_find_by_supi((char *)supi);
++    if (!udm_ue) {
++        cJSON_Delete(root);
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "UE not registered (no UDM context)", "USER_NOT_FOUND");
++        return;
++    }
++    upu = upu_get(supi);
++    upu_expire(upu);
++    if (((upu->stage == UPU_SPAF || upu->stage == UPU_AUSF ||
++            upu->stage == UPU_NOTIFY) &&
++            ogs_time_now() - upu->started < UPU_STALE) ||
++            upu->stage == UPU_WAIT_ACK) {
++        cJSON_Delete(root);
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_CONFLICT,
++                upu->stage == UPU_WAIT_ACK ?
++                "an update waits for the UE's acknowledgement (20 s)" :
++                "a UE parameters update is in progress", NULL);
++        return;
++    }
++    if (upu->stage == UPU_SPAF || upu->stage == UPU_AUSF ||
++            upu->stage == UPU_NOTIFY)
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT,
++                "no answer within 15 s, superseded");
++
++    upu_set(&upu->routing_id, ri->valuestring);
++    upu->ack = ack ? cJSON_IsTrue(ack) : true;
++    upu->reg = reg ? cJSON_IsTrue(reg) : false;
++    upu->tamper = tamper ? cJSON_IsTrue(tamper) : false;
++    cJSON_Delete(root);
++    upu_set(&upu->sec_packet, NULL);
++    upu_set(&upu->provisioning_time, NULL);
++    upu_set(&upu->error, NULL);
++    upu_set(&upu->ack_result, NULL);
++    upu->mac_iausf[0] = upu->counter[0] = upu->xmac_iue[0] = 0;
++    upu->stream_id = ogs_sbi_id_from_stream(stream);
++    upu->started = ogs_time_now();
++    upu->gen = ++upu_last_gen ? upu_last_gen : ++upu_last_gen;
++    upu->mismatch_seen = false;
++    upu->stage = UPU_SPAF;
++
++    ogs_info("[%s] UPU: OAM trigger, routing indicator %s, ack %d, reg %d%s",
++            supi, upu->routing_id, upu->ack, upu->reg,
++            upu->tamper ? ", MAC tampered" : "");
++    if (upu_send(udm_ue, upu, OpenAPI_service_name_nspaf_secured_packet,
++                NULL, upu_build_spaf) != OGS_OK)
++        upu_fail(upu, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "Nspaf_SecuredPacket not sent");
++}
++
++static void upu_oam(ogs_sbi_stream_t *stream, ogs_sbi_request_t *request)
++{
++    const char *supi = strstr(request->h.uri, OAM_API_PREFIX) +
++        strlen(OAM_API_PREFIX);
++    udm_upu_t *upu = NULL;
++    cJSON *o = NULL;
++
++    if (!supi[0] || strchr(supi, '/') || strchr(supi, '?') ||
++            strlen(supi) > OGS_MAX_IMSI_BCD_LEN + 5) {
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "resource: /upu-oam/v1/{supi}", NULL);
++        return;
++    }
++    if (!strcmp(request->h.method, OGS_SBI_HTTP_METHOD_POST)) {
++        upu_trigger(stream, supi, request);
++        return;
++    }
++    if (strcmp(request->h.method, OGS_SBI_HTTP_METHOD_GET) != 0) {
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_METHOD_NOT_ALLOWED,
++                "GET or POST", NULL);
++        return;
++    }
++    upu = upu_find(supi);
++    if (!upu) {
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "no UE parameters update for this SUPI", NULL);
++        return;
++    }
++    upu_expire(upu);
++    o = upu_status_json(upu);
++    upu_send_json(stream, OGS_SBI_HTTP_STATUS_OK, o);
++    cJSON_Delete(o);
++}
++
++/* PUT .../nudm-sdm/v2/{supi}/am-data/upu-ack  AcknowledgeInfo */
++static void upu_ack(ogs_sbi_stream_t *stream, ogs_sbi_request_t *request)
++{
++    char supi[OGS_MAX_IMSI_BCD_LEN + 16];
++    const char *end = strstr(request->h.uri, UPU_ACK_SUFFIX);
++    const char *start = end;
++    udm_upu_t *upu = NULL;
++    cJSON *root = NULL, *unreach, *ptime;
++    char mac[33];
++    bool was_notify = false;
++
++    if (strcmp(request->h.method, OGS_SBI_HTTP_METHOD_PUT) != 0) {
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_METHOD_NOT_ALLOWED,
++                "upu-ack: PUT", NULL);
++        return;
++    }
++    while (start > request->h.uri && start[-1] != '/')
++        start--;
++    if (end - start < 1 || (size_t)(end - start) >= sizeof(supi)) {
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "no SUPI", "INVALID_MSG_FORMAT");
++        return;
++    }
++    memcpy(supi, start, end - start);
++    supi[end - start] = 0;
++
++    root = request->http.content ? cJSON_Parse(request->http.content) : NULL;
++    ptime = cJSON_GetObjectItemCaseSensitive(root, "provisioningTime");
++    unreach = cJSON_GetObjectItemCaseSensitive(root, "ueNotReachable");
++    if (!cJSON_IsObject(root) || !cJSON_IsString(ptime)) {
++        cJSON_Delete(root);
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "AcknowledgeInfo with provisioningTime", "MANDATORY_IE_MISSING");
++        return;
++    }
++    /* the ack of the update in progress: it may come before the AMF's answer
++     * to the notification; ueNotReachable also when no ack was asked */
++    upu = upu_find(supi);
++    if (upu)
++        upu_expire(upu);
++    if (!upu || upu->ack_result || !upu->provisioning_time ||
++            strcmp(upu->provisioning_time, ptime->valuestring) != 0 ||
++            !(upu->stage == UPU_NOTIFY || upu->stage == UPU_WAIT_ACK ||
++              (upu->stage == UPU_DONE && cJSON_IsTrue(unreach))) ||
++            (!upu->ack && !cJSON_IsTrue(unreach))) {
++        ogs_warn("[%s] UPU: upu-ack for no pending update (%s)", supi,
++                ptime->valuestring);
++        cJSON_Delete(root);
++        upu_send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "no UE parameters update waits for this ack",
++                "CONTEXT_NOT_FOUND");
++        return;
++    }
++    was_notify = upu->stage == UPU_NOTIFY;
++    if (cJSON_IsTrue(unreach)) {
++        /* TS 23.502 4.20.2 step 3: the update stays pending at the UDM;
++         * this UDM does not resend it */
++        upu_set(&upu->ack_result, "ue-not-reachable");
++        upu->stage = UPU_FAILED;
++        upu_set(&upu->error, "AMF: UE not reachable");
++        ogs_warn("[%s] UPU: AMF reports the UE not reachable", supi);
++    } else if (upu_hex(root, "upuMacIue", mac, sizeof(mac)) &&
++            strcmp(mac, upu->xmac_iue) == 0) {
++        upu_set(&upu->ack_result, "verified");
++        upu->stage = UPU_DONE;
++        ogs_info("[%s] UPU: UPU-MAC-IUE verified (CounterUPU %s)", supi,
++                upu->counter);
++    } else {
++        /* not final: possibly the late ack of an earlier update */
++        upu->mismatch_seen = true;
++        ogs_warn("[%s] UPU: UPU-MAC-IUE does not match UPU-XMAC-IUE "
++                "(CounterUPU %s), still waiting", supi, upu->counter);
++    }
++    /* a final result before the AMF answered the notification: answer the
++     * trigger now (the callback finds it answered) */
++    if (was_notify && upu->stage != UPU_NOTIFY)
++        upu_answer_trigger(upu, OGS_SBI_HTTP_STATUS_OK);
++    cJSON_Delete(root);
++    upu_send_json(stream, OGS_SBI_HTTP_STATUS_NO_CONTENT, NULL);
++}
++
++void udm_upu_handle_request(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request)
++{
++    ogs_assert(stream);
++    ogs_assert(request);
++    if (strstr(request->h.uri, OAM_API_PREFIX))
++        upu_oam(stream, request);
++    else
++        upu_ack(stream, request);
++}
+diff --git a/src/udm/udm-upu.h b/src/udm/udm-upu.h
+new file mode 100644
+index 000000000..7dd6bd5df
+--- /dev/null
++++ b/src/udm/udm-upu.h
+@@ -0,0 +1,39 @@
++/*
++ * UE parameters update via the UDM control plane
++ * (TS 23.502 4.20.2, TS 33.501 6.15), UDM side
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ */
++
++#ifndef UDM_UPU_H
++#define UDM_UPU_H
++
++#include "context.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* the OAM trigger/status (/upu-oam/v1/) and the upu-ack
++ * (.../nudm-sdm/v2/{supi}/am-data/upu-ack): handled here, not by lib/sbi */
++bool udm_upu_is_request(ogs_sbi_request_t *request);
++/* udm_context_final(): the per-SUPI update state */
++void udm_upu_final(void);
++void udm_upu_handle_request(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request);
++
++/* answers of the SP-AF and the AUSF */
++bool udm_upu_is_response(ogs_sbi_response_t *response);
++void udm_upu_handle_response(ogs_sbi_response_t *response,
++        ogs_pool_id_t xact_id);
++bool udm_upu_is_xact(ogs_sbi_xact_t *xact);
++void udm_upu_handle_timeout(ogs_sbi_xact_t *xact);
++/* udm_ue_remove(): the UE's SP-AF and AUSF transactions */
++void udm_upu_ue_remove(udm_ue_t *udm_ue);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* UDM_UPU_H */

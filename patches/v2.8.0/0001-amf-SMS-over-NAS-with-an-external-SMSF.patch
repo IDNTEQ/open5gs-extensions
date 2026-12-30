@@ -1,0 +1,1798 @@
+From 4baf149107b68d8e5fcbcf6670cecb47c669df88 Mon Sep 17 00:00:00 2001
+From: Adriaan de Haan <adriaan.dehaan@gmail.com>
+Date: Wed, 30 Dec 2026 14:16:23 +0000
+Subject: [PATCH 1/4] amf: SMS over NAS with an external SMSF
+
+The AMF acts as the SMSF's peer for SMS over NAS (TS 23.502 4.13.3).
+Open5GS has no SMSF; this connects the AMF to an external one.
+Changes are in src/amf and configs/open5gs/amf.yaml.in; lib/ is unchanged.
+
+Off by default: amf.sms_over_nas: true turns it on. Off, the AMF behaves
+as without this change: no SMSF traffic, "SMS over NAS transport allowed"
+never set, UL NAS TRANSPORT with SMS and N1N2MessageTransfer with N1 SMS
+handled as before, no namf-mt service and no SMSF in allowedNfTypes.
+
+- Nsmsf_SMService_Activate / Deactivate / UplinkSMS (TS 29.540), consumer
+  side. The SMSF is selected by delegated discovery through the SCP
+  (target-nf-type SMSF, service-names nsmsf-sms). Registration Accept waits
+  for Activate and sets "SMS over NAS transport allowed" only after a 201
+  or 204 (TS 24.501 5.5.1.2.4). When no SMSF is found (through the SCP or
+  by direct NRF discovery) the registration goes on with SMS not allowed;
+  it is never rejected for it.
+- UL NAS TRANSPORT with payload container type SMS -> UplinkSMS
+  (TS 24.501 5.4.5.2.3 b, 5.4.5.2.5 b).
+- Namf_Communication N1N2MessageTransfer with n1MessageClass SMS -> DL NAS
+  TRANSPORT with payload container type SMS. In CM-IDLE the message is
+  stored, the UE is paged, and the AMF answers 202 ATTEMPTING_TO_REACH_UE
+  (TS 29.518 5.2.2.3.1). A stored message that is not delivered (paging
+  fails, the DL NAS TRANSPORT fails, the UE deregisters) is reported with
+  an N1N2TransferFailureNotification.
+- Namf_MT EnableUEReachability, PUT .../ue-reachind (TS 29.518 5.5.2.2);
+  namf-mt in the NF profile and SMSF in its allowedNfTypes.
+
+lib/sbi has no Nsmsf_SMService or Namf_MT models, so amf-sms.c builds and
+reads those bodies with cJSON.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/open5gs/amf.yaml.in |    3 +
+ src/amf/amf-sm.c            |   21 +
+ src/amf/amf-sms.c           | 1243 +++++++++++++++++++++++++++++++++++
+ src/amf/amf-sms.h           |   66 ++
+ src/amf/context.c           |    8 +
+ src/amf/context.h           |   26 +
+ src/amf/gmm-build.c         |    3 +
+ src/amf/gmm-handler.c       |   10 +
+ src/amf/gmm-sm.c            |    8 +
+ src/amf/meson.build         |    1 +
+ src/amf/namf-handler.c      |    8 +
+ src/amf/nas-path.c          |   11 +
+ src/amf/nnrf-handler.c      |   12 +
+ src/amf/sbi-path.c          |   18 +
+ 14 files changed, 1438 insertions(+)
+ create mode 100644 src/amf/amf-sms.c
+ create mode 100644 src/amf/amf-sms.h
+
+diff --git a/configs/open5gs/amf.yaml.in b/configs/open5gs/amf.yaml.in
+index 3919c5c2c..12dc27198 100644
+--- a/configs/open5gs/amf.yaml.in
++++ b/configs/open5gs/amf.yaml.in
+@@ -55,6 +55,9 @@ amf:
+ #      value: 720   # 12 minutes * 60 = 720 seconds
+     t3512:
+       value: 540    # 9 minutes * 60 = 540 seconds
++#  sms_over_nas: true  # SMS over NAS through an external SMSF (Nsmsf_SMService,
++#                      # Namf_MT). Default false: no SMSF is used and
++#                      # "SMS over NAS transport allowed" is never set.
+ 
+ ################################################################################
+ # SBI Server
+diff --git a/src/amf/amf-sm.c b/src/amf/amf-sm.c
+index 1236df30e..0e961a04e 100644
+--- a/src/amf/amf-sm.c
++++ b/src/amf/amf-sm.c
+@@ -27,6 +27,7 @@
+ #include "nsmf-handler.h"
+ #include "nnssf-handler.h"
+ #include "nas-security.h"
++#include "amf-sms.h"
+ 
+ void amf_state_initial(ogs_fsm_t *s, amf_event_t *e)
+ {
+@@ -124,6 +125,12 @@ void amf_state_operational(ogs_fsm_t *s, amf_event_t *e)
+             }
+         }
+ 
++        /* Namf_MT (no lib/sbi model) */
++        if (amf_self()->sms_over_nas && amf_sms_is_namf_mt(sbi_request)) {
++            amf_sms_handle_namf_mt(stream, sbi_request);
++            break;
++        }
++
+         /*
+          * For standard APIs: parse the complete request (header + body)
+          */
+@@ -323,6 +330,15 @@ void amf_state_operational(ogs_fsm_t *s, amf_event_t *e)
+ 
+         sbi_response = e->h.sbi.response;
+         ogs_assert(sbi_response);
++
++        /* Nsmsf_SMService (no lib/sbi model) */
++        if (amf_sms_is_nsmsf_response(sbi_response)) {
++            amf_sms_handle_nsmsf_response(sbi_response,
++                    OGS_POINTER_TO_UINT(e->h.sbi.data));
++            ogs_sbi_response_free(sbi_response);
++            break;
++        }
++
+         rv = ogs_sbi_parse_response(&sbi_message, sbi_response);
+         if (rv != OGS_OK) {
+             ogs_error("cannot parse HTTP response");
+@@ -800,6 +816,11 @@ void amf_state_operational(ogs_fsm_t *s, amf_event_t *e)
+                 break;
+             }
+ 
++            if (sbi_xact->service_name == OpenAPI_service_name_nsmsf_sms) {
++                amf_sms_handle_nsmsf_timeout(sbi_xact);
++                break;
++            }
++
+             amf_nnrf_handle_failed_amf_discovery(sbi_xact);
+             break;
+ 
+diff --git a/src/amf/amf-sms.c b/src/amf/amf-sms.c
+new file mode 100644
+index 000000000..c7c17ba4e
+--- /dev/null
++++ b/src/amf/amf-sms.c
+@@ -0,0 +1,1243 @@
++/*
++ * AMF as SMSF client (SMS over NAS)
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ *
++ * Open5GS 2.8.0 lib/sbi has no Nsmsf_SMService or Namf_MT models and its
++ * parser rejects their JSON bodies, so this file builds and reads those
++ * bodies itself with cJSON and keeps lib/ unchanged.
++ */
++
++#include "amf-sms.h"
++#include "amf-sm.h"
++#include "nas-path.h"
++#include "nas-security.h"
++#include "ngap-path.h"
++#include "sbi-path.h"
++#include "timer.h"
++
++#define SMS_API_ROOT_SERVICE   "nsmsf-sms"
++#define SMS_CONTENT_ID         "sms"
++#define SMS_CONTENT_TYPE       "application/vnd.3gpp.sms"
++#define NAMF_MT_SERVICE        "namf-mt"
++#define NAMF_MT_RES_REACHIND   "ue-reachind"
++
++typedef enum {
++    SMS_OP_ACTIVATE = 1,
++    SMS_OP_DEACTIVATE,
++    SMS_OP_UPLINK,
++} sms_op_e;
++
++/* AMF-owned bound on the deferred Registration Accept: lib/sbi drops a
++ * delegated-discovery transaction on transport failure without an event */
++#define SMS_ACTIVATE_WATCHDOG   ogs_time_from_sec(5)
++
++static uint64_t sms_record_seq;
++
++static void sms_activate_done(amf_ue_t *amf_ue, int status);
++
++/*********************************************************************
++ * helpers
++ *********************************************************************/
++
++static void sms_add_ue_location(amf_ue_t *amf_ue, cJSON *root)
++{
++    OpenAPI_user_location_t ueLocation;
++    cJSON *item = NULL;
++    char *tz = NULL;
++
++    memset(&ueLocation, 0, sizeof(ueLocation));
++    ueLocation.nr_location = ogs_sbi_build_nr_location(
++            &amf_ue->nr_tai, &amf_ue->nr_cgi);
++    if (ueLocation.nr_location) {
++        if (amf_ue->ue_location_timestamp)
++            ueLocation.nr_location->ue_location_timestamp =
++                ogs_sbi_gmtime_string(amf_ue->ue_location_timestamp);
++        item = OpenAPI_user_location_convertToJSON(&ueLocation);
++        if (item)
++            cJSON_AddItemToObject(root, "ueLocation", item);
++        if (ueLocation.nr_location->ue_location_timestamp)
++            ogs_free(ueLocation.nr_location->ue_location_timestamp);
++        ogs_sbi_free_nr_location(ueLocation.nr_location);
++    }
++
++    tz = ogs_sbi_timezone_string(ogs_timezone());
++    if (tz) {
++        cJSON_AddStringToObject(root, "ueTimeZone", tz);
++        ogs_free(tz);
++    }
++}
++
++static ogs_sbi_request_t *sms_build_base(
++        amf_ue_t *amf_ue, const char *method, const char *subresource)
++{
++    ogs_sbi_message_t message;
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)method;
++    message.h.service.name = (char *)SMS_API_ROOT_SERVICE;
++    message.h.api.version = (char *)OGS_SBI_API_V2;
++    message.h.resource.component[0] =
++        (char *)OGS_SBI_RESOURCE_NAME_UE_CONTEXTS;
++    message.h.resource.component[1] = amf_ue->supi;
++    message.h.resource.component[2] = (char *)subresource;
++
++    return ogs_sbi_build_request(&message);
++}
++
++/* TS 29.540 6.1.3.2.3.1 PUT .../ue-contexts/{supi}: UeSmsContextData */
++static ogs_sbi_request_t *sms_build_activate(amf_ue_t *amf_ue, void *data)
++{
++    ogs_sbi_request_t *request = NULL;
++    cJSON *root = NULL;
++    char *body = NULL;
++
++    ogs_assert(amf_ue);
++    ogs_assert(amf_ue->supi);
++
++    request = sms_build_base(amf_ue, OGS_SBI_HTTP_METHOD_PUT, NULL);
++    if (!request)
++        return NULL;
++
++    root = cJSON_CreateObject();
++    ogs_assert(root);
++    cJSON_AddStringToObject(root, "supi", amf_ue->supi);
++    cJSON_AddStringToObject(root, "amfId", NF_INSTANCE_ID(ogs_sbi_self()->nf_instance));
++    cJSON_AddStringToObject(root, "accessType", "3GPP_ACCESS");
++    if (amf_ue->pei)
++        cJSON_AddStringToObject(root, "pei", amf_ue->pei);
++    if (amf_ue->num_of_msisdn && amf_ue->msisdn[0]) {
++        char *gpsi = ogs_msprintf("%s-%s",
++                OGS_ID_GPSI_TYPE_MSISDN, amf_ue->msisdn[0]);
++        ogs_assert(gpsi);
++        cJSON_AddStringToObject(root, "gpsi", gpsi);
++        ogs_free(gpsi);
++    }
++    sms_add_ue_location(amf_ue, root);
++
++    body = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++    ogs_assert(body);
++
++    request->http.content = ogs_strdup(body);
++    ogs_assert(request->http.content);
++    request->http.content_length = strlen(body);
++    cJSON_free(body);
++    ogs_sbi_header_set(request->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++
++    return request;
++}
++
++/* TS 29.540 6.1.3.2.3.2 DELETE .../ue-contexts/{supi} */
++static ogs_sbi_request_t *sms_build_deactivate(amf_ue_t *amf_ue, void *data)
++{
++    ogs_assert(amf_ue);
++    ogs_assert(amf_ue->supi);
++    return sms_build_base(amf_ue, OGS_SBI_HTTP_METHOD_DELETE, NULL);
++}
++
++/*
++ * TS 29.540 6.1.3.3.3.1 POST .../ue-contexts/{supi}/sendsms
++ * multipart/related: SmsRecordData (JSON) + application/vnd.3gpp.sms
++ */
++static ogs_sbi_request_t *sms_build_uplink(amf_ue_t *amf_ue, void *data)
++{
++    ogs_pkbuf_t *sms = data;
++    ogs_sbi_request_t *request = NULL;
++    cJSON *root = NULL, *payload = NULL;
++    char *json = NULL, *record_id = NULL, *content_type = NULL;
++    char boundary[40];
++    unsigned char digest[16];
++    char *p = NULL, *last = NULL;
++    size_t size;
++
++    ogs_assert(amf_ue);
++    ogs_assert(amf_ue->supi);
++    ogs_assert(sms);
++
++    request = sms_build_base(amf_ue, OGS_SBI_HTTP_METHOD_POST, "sendsms");
++    if (!request)
++        return NULL;
++
++    record_id = ogs_msprintf("%s-%llu",
++            NF_INSTANCE_ID(ogs_sbi_self()->nf_instance),
++            (unsigned long long)++sms_record_seq);
++    ogs_assert(record_id);
++
++    root = cJSON_CreateObject();
++    ogs_assert(root);
++    cJSON_AddStringToObject(root, "smsRecordId", record_id);
++    payload = cJSON_AddObjectToObject(root, "smsPayload");
++    ogs_assert(payload);
++    cJSON_AddStringToObject(payload, "contentId", SMS_CONTENT_ID);
++    cJSON_AddStringToObject(root, "accessType", "3GPP_ACCESS");
++    if (amf_ue->pei)
++        cJSON_AddStringToObject(root, "pei", amf_ue->pei);
++    sms_add_ue_location(amf_ue, root);
++    json = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++    ogs_free(record_id);
++    ogs_assert(json);
++
++    ogs_random(digest, sizeof(digest));
++    strcpy(boundary, "=-");
++    ogs_assert(ogs_base64_encode_from_buffer(boundary + 2,
++                sizeof(boundary) - 2, digest, sizeof(digest)) > 0);
++
++    size = strlen(json) + sms->len + 3 * strlen(boundary) + 256;
++    p = request->http.content = ogs_calloc(1, size);
++    ogs_assert(p);
++    last = p + size;
++
++    p = ogs_slprintf(p, last, "--%s\r\n%s: %s\r\n\r\n%s\r\n",
++            boundary, OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE, json);
++    p = ogs_slprintf(p, last, "--%s\r\n%s: %s\r\n%s: %s\r\n\r\n",
++            boundary, OGS_SBI_CONTENT_ID, SMS_CONTENT_ID,
++            OGS_SBI_CONTENT_TYPE, SMS_CONTENT_TYPE);
++    ogs_assert(p + sms->len < last);
++    memcpy(p, sms->data, sms->len);
++    p += sms->len;
++    p = ogs_slprintf(p, last, "\r\n--%s--\r\n", boundary);
++    request->http.content_length = p - request->http.content;
++    cJSON_free(json);
++
++    content_type = ogs_msprintf("%s; boundary=\"%s\"",
++            OGS_SBI_CONTENT_MULTIPART_TYPE, boundary);
++    ogs_assert(content_type);
++    ogs_sbi_header_set(request->http.headers,
++            OGS_SBI_CONTENT_TYPE, content_type);
++    ogs_free(content_type);
++
++    return request;
++}
++
++/*
++ * Like amf_ue_sbi_discover_and_send() but an SMSF failure never rejects
++ * the UE: SMS over NAS is optional (TS 23.502 4.13.3.1).
++ */
++static int sms_send(amf_ue_t *amf_ue, sms_op_e op,
++        ogs_sbi_request_t *(*build)(amf_ue_t *amf_ue, void *data),
++        void *data, ogs_pool_id_t *xact_id)
++{
++    ogs_sbi_xact_t *xact = NULL;
++    int rv;
++
++    xact = ogs_sbi_xact_add(amf_ue->id, &amf_ue->sbi,
++            OpenAPI_service_name_nsmsf_sms, NULL,
++            (ogs_sbi_build_f)build, amf_ue, data);
++    if (!xact) {
++        ogs_error("[%s] Nsmsf xact failed (op %d)", amf_ue->supi, op);
++        return OGS_ERROR;
++    }
++    xact->state = op;
++    if (xact_id)
++        *xact_id = xact->id;
++
++    rv = ogs_sbi_discover_and_send(xact);
++    if (rv != OGS_OK) {
++        ogs_error("[%s] Nsmsf send failed (op %d)", amf_ue->supi, op);
++        ogs_sbi_xact_remove(xact);
++        return OGS_ERROR;
++    }
++
++    return OGS_OK;
++}
++
++static void sms_hold_n2(amf_ue_t *amf_ue)
++{
++    amf_sess_t *sess = NULL;
++
++    ogs_list_for_each(&amf_ue->sess_list, sess) {
++        if (sess->transfer.pdu_session_resource_setup_request) {
++            if (sess->sms_held_n2)
++                ogs_pkbuf_free(sess->sms_held_n2);
++            sess->sms_held_n2 =
++                sess->transfer.pdu_session_resource_setup_request;
++            sess->transfer.pdu_session_resource_setup_request = NULL;
++        }
++    }
++}
++
++static void sms_restore_n2(amf_ue_t *amf_ue, bool discard)
++{
++    amf_sess_t *sess = NULL;
++
++    ogs_list_for_each(&amf_ue->sess_list, sess) {
++        if (!sess->sms_held_n2)
++            continue;
++        if (discard) {
++            ogs_pkbuf_free(sess->sms_held_n2);
++        } else {
++            AMF_SESS_CLEAR_N2_TRANSFER(sess,
++                    pdu_session_resource_setup_request);
++            sess->transfer.pdu_session_resource_setup_request =
++                sess->sms_held_n2;
++        }
++        sess->sms_held_n2 = NULL;
++    }
++}
++
++static void sms_send_json(ogs_sbi_stream_t *stream, int status,
++        const char *json, const char *location)
++{
++    ogs_sbi_response_t *response = NULL;
++
++    response = ogs_sbi_response_new();
++    ogs_assert(response);
++    response->status = status;
++    if (json) {
++        response->http.content = ogs_strdup(json);
++        ogs_assert(response->http.content);
++        response->http.content_length = strlen(json);
++        ogs_sbi_header_set(response->http.headers,
++                OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    }
++    if (location)
++        ogs_sbi_header_set(response->http.headers, "Location", location);
++    ogs_assert(true == ogs_sbi_server_send_response(stream, response));
++}
++
++static void sms_reachind_reply(amf_ue_t *amf_ue, bool reachable)
++{
++    ogs_sbi_stream_t *stream = NULL;
++
++    if (amf_ue->sms.reachind_stream_id == OGS_INVALID_POOL_ID)
++        return;
++
++    stream = ogs_sbi_stream_find_by_id(amf_ue->sms.reachind_stream_id);
++    amf_ue->sms.reachind_stream_id = OGS_INVALID_POOL_ID;
++    if (!stream) {
++        ogs_warn("[%s] EnableUEReachability stream gone", amf_ue->supi);
++        return;
++    }
++
++    if (reachable) {
++        ogs_info("[%s] Namf_MT EnableUEReachability: REACHABLE",
++                amf_ue->supi);
++        sms_send_json(stream, OGS_SBI_HTTP_STATUS_OK,
++                "{\"reachability\":\"REACHABLE\"}", NULL);
++    } else {
++        /* TS 29.518 Table 6.3.3.2.3.1-3 */
++        ogs_warn("[%s] Namf_MT EnableUEReachability: UE_NOT_RESPONDING",
++                amf_ue->supi);
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT, NULL,
++                "UE not responding", amf_ue->supi, "UE_NOT_RESPONDING"));
++    }
++}
++
++static int sms_notify_cb(int status, ogs_sbi_response_t *response, void *data)
++{
++    if (status != OGS_OK) {
++        ogs_warn("N1N2 failure notification (SMS) failed [%d]", status);
++        return OGS_ERROR;
++    }
++    ogs_assert(response);
++    if (response->status != OGS_SBI_HTTP_STATUS_NO_CONTENT)
++        ogs_warn("N1N2 failure notification (SMS) answered [%d]",
++                response->status);
++    ogs_sbi_response_free(response);
++    return OGS_OK;
++}
++
++/* TS 29.518 6.1.5.2 N1N2TransferFailureNotification for the stored SMS */
++static void sms_send_failure_notify(amf_ue_t *amf_ue)
++{
++    OpenAPI_n1_n2_msg_txfr_failure_notification_t notification;
++    ogs_sbi_message_t message;
++    ogs_sbi_request_t *request = NULL;
++    ogs_sbi_client_t *client = amf_ue->sms.notify.client;
++
++    if (!amf_ue->sms.notify_uri || !amf_ue->sms.n1_location || !client)
++        return;
++
++    memset(&notification, 0, sizeof(notification));
++    notification.cause = OpenAPI_n1_n2_message_transfer_cause_UE_NOT_RESPONDING;
++    notification.n1n2_msg_data_uri = amf_ue->sms.n1_location;
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)OGS_SBI_HTTP_METHOD_POST;
++    message.h.uri = amf_ue->sms.notify_uri;
++    message.N1N2MsgTxfrFailureNotification = &notification;
++    message.http.custom.callback =
++        (char *)OGS_SBI_CALLBACK_NAMF_COMMUNICATION_ONN1N2TRANSFERFAILURE;
++
++    request = ogs_sbi_build_request(&message);
++    if (!request) {
++        ogs_error("[%s] failure notification build failed", amf_ue->supi);
++        return;
++    }
++    if (ogs_sbi_send_request_to_client(
++                client, sms_notify_cb, request, NULL) != true)
++        ogs_error("[%s] failure notification send failed", amf_ue->supi);
++    ogs_sbi_request_free(request);
++}
++
++static void sms_clear_pending_n1(amf_ue_t *amf_ue);
++
++/* an accepted (202) MT SMS that will not be delivered: notify, then drop */
++static void sms_fail_pending_n1(amf_ue_t *amf_ue, const char *why)
++{
++    if (amf_ue->sms.pending_n1) {
++        ogs_warn("[%s] %s: stored MT SMS discarded", amf_ue->supi, why);
++        sms_send_failure_notify(amf_ue);
++    }
++    sms_clear_pending_n1(amf_ue);
++}
++
++static void sms_clear_pending_n1(amf_ue_t *amf_ue)
++{
++    if (amf_ue->sms.pending_n1)
++        ogs_pkbuf_free(amf_ue->sms.pending_n1);
++    amf_ue->sms.pending_n1 = NULL;
++    if (amf_ue->sms.n1_location)
++        ogs_free(amf_ue->sms.n1_location);
++    amf_ue->sms.n1_location = NULL;
++    if (amf_ue->sms.notify_uri)
++        ogs_free(amf_ue->sms.notify_uri);
++    amf_ue->sms.notify_uri = NULL;
++}
++
++/* client for n1n2FailureTxfNotifURI, held by the UE like sess->paging */
++static bool sms_setup_notify_client(amf_ue_t *amf_ue, const char *uri)
++{
++    ogs_sbi_client_t *client = NULL;
++    OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
++    char *fqdn = NULL;
++    uint16_t fqdn_port = 0;
++    ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
++
++    if (ogs_sbi_getaddr_from_uri(&scheme, &fqdn, &fqdn_port, &addr, &addr6,
++                (char *)uri) == false || scheme == OpenAPI_uri_scheme_NULL) {
++        ogs_error("[%s] Invalid n1n2FailureTxfNotifURI [%s]",
++                amf_ue->supi, uri);
++        return false;
++    }
++    client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
++    if (!client)
++        client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
++    ogs_free(fqdn);
++    ogs_freeaddrinfo(addr);
++    ogs_freeaddrinfo(addr6);
++    if (!client) {
++        ogs_error("[%s] ogs_sbi_client_add() failed", amf_ue->supi);
++        return false;
++    }
++    OGS_SBI_SETUP_CLIENT(&amf_ue->sms.notify, client);
++    return true;
++}
++
++/* N1N2MessageTransferError (TS 29.518 6.1.6.2.31) for 409/504 */
++static void sms_n1n2_error(ogs_sbi_stream_t *stream, int status,
++        const char *title, const char *detail, const char *cause)
++{
++    OpenAPI_problem_details_t problem;
++    cJSON *root = NULL, *item = NULL;
++    char *json = NULL;
++
++    memset(&problem, 0, sizeof(problem));
++    problem.is_status = true;
++    problem.status = status;
++    problem.title = (char *)title;
++    problem.detail = (char *)detail;
++    problem.cause = (char *)cause;
++
++    root = cJSON_CreateObject();
++    ogs_assert(root);
++    item = OpenAPI_problem_details_convertToJSON(&problem);
++    ogs_assert(item);
++    cJSON_AddItemToObject(root, "error", item);
++    json = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++    ogs_assert(json);
++    sms_send_json(stream, status, json, NULL);
++    cJSON_free(json);
++}
++
++static void sms_watchdog_stop(amf_ue_t *amf_ue)
++{
++    if (amf_ue->sms.watchdog)
++        ogs_timer_stop(amf_ue->sms.watchdog);
++}
++
++static void sms_watchdog_expire(void *data)
++{
++    amf_ue_t *amf_ue = amf_ue_find_by_id(OGS_POINTER_TO_UINT(data));
++    ogs_sbi_xact_t *xact = NULL;
++
++    if (!amf_ue || amf_ue->sms.activate_xact_id == OGS_INVALID_POOL_ID)
++        return;
++
++    ogs_warn("[%s] Nsmsf_SMService_Activate: no answer", amf_ue->supi);
++    xact = ogs_sbi_xact_find_by_id(amf_ue->sms.activate_xact_id);
++    if (xact)
++        ogs_sbi_xact_remove(xact);
++    amf_ue->sms.activate_xact_id = OGS_INVALID_POOL_ID;
++    /* the PUT may still succeed: undo it on deregistration/withdrawal */
++    amf_ue->sms.uncertain = true;
++    sms_activate_done(amf_ue, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT);
++}
++
++static void sms_watchdog_start(amf_ue_t *amf_ue)
++{
++    if (!amf_ue->sms.watchdog) {
++        amf_ue->sms.watchdog = ogs_timer_add(ogs_app()->timer_mgr,
++                sms_watchdog_expire, OGS_UINT_TO_POINTER(amf_ue->id));
++        ogs_assert(amf_ue->sms.watchdog);
++    }
++    ogs_timer_start(amf_ue->sms.watchdog, SMS_ACTIVATE_WATCHDOG);
++}
++
++/*
++ * Pending MT work (stored N1 SMS, EnableUEReachability) normally ends with
++ * the UE connecting or T3513 giving up. A Registration/Service Request
++ * stops T3513; if that procedure then fails, this guard ends the work.
++ */
++static void sms_mt_guard_expire(void *data)
++{
++    amf_ue_t *amf_ue = amf_ue_find_by_id(OGS_POINTER_TO_UINT(data));
++
++    if (!amf_ue)
++        return;
++    if (amf_ue->sms.pending_n1 ||
++            amf_ue->sms.reachind_stream_id != OGS_INVALID_POOL_ID) {
++        ogs_warn("[%s] MT SMS work not completed in time", amf_ue->supi);
++        amf_sms_paging_failed(amf_ue);
++    }
++}
++
++static void sms_mt_guard_start(amf_ue_t *amf_ue)
++{
++    amf_timer_cfg_t *t3513 = amf_timer_cfg(AMF_TIMER_T3513);
++
++    if (!amf_ue->sms.mt_guard) {
++        amf_ue->sms.mt_guard = ogs_timer_add(ogs_app()->timer_mgr,
++                sms_mt_guard_expire, OGS_UINT_TO_POINTER(amf_ue->id));
++        ogs_assert(amf_ue->sms.mt_guard);
++    }
++    ogs_timer_start(amf_ue->sms.mt_guard,
++            t3513->duration * (t3513->max_count + 1) + ogs_time_from_sec(2));
++}
++
++static void sms_mt_guard_stop(amf_ue_t *amf_ue)
++{
++    if (amf_ue->sms.mt_guard)
++        ogs_timer_stop(amf_ue->sms.mt_guard);
++}
++
++/* TS 24.501 5.4.5.3.2 case b): DL NAS TRANSPORT, payload type SMS */
++static int sms_send_downlink(amf_ue_t *amf_ue, ogs_pkbuf_t *sms)
++{
++    ran_ue_t *ran_ue = NULL;
++    ogs_nas_5gs_message_t message;
++    ogs_nas_5gs_dl_nas_transport_t *dl_nas_transport =
++        &message.gmm.dl_nas_transport;
++    ogs_pkbuf_t *gmmbuf = NULL;
++
++    ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
++    if (!ran_ue) {
++        ogs_error("[%s] DL SMS: NG context removed", amf_ue->supi);
++        return OGS_NOTFOUND;
++    }
++
++    memset(&message, 0, sizeof(message));
++    message.h.security_header_type =
++        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
++    message.h.extended_protocol_discriminator =
++        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
++    message.gmm.h.extended_protocol_discriminator =
++        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
++    message.gmm.h.message_type = OGS_NAS_5GS_DL_NAS_TRANSPORT;
++
++    dl_nas_transport->payload_container_type.value =
++        OGS_NAS_PAYLOAD_CONTAINER_SMS;
++    dl_nas_transport->payload_container.length = sms->len;
++    dl_nas_transport->payload_container.buffer = sms->data;
++
++    gmmbuf = nas_5gs_security_encode(amf_ue, &message);
++    if (!gmmbuf) {
++        ogs_error("[%s] DL SMS: NAS encode failed", amf_ue->supi);
++        return OGS_ERROR;
++    }
++
++    ogs_info("[%s] DL NAS transport (SMS, %d bytes)", amf_ue->supi, sms->len);
++    return nas_5gs_send_to_downlink_nas_transport(ran_ue, amf_ue, gmmbuf);
++}
++
++/*********************************************************************
++ * Registration (TS 23.502 4.2.2.2.2 step 21b, 4.13.3.1)
++ *********************************************************************/
++
++void amf_sms_registration_request(amf_ue_t *amf_ue,
++        ogs_nas_5gs_registration_request_t *registration_request,
++        bool new_procedure)
++{
++    bool requested = false;
++
++    ogs_assert(amf_ue);
++    ogs_assert(registration_request);
++
++    if (!amf_self()->sms_over_nas)
++        return;
++
++    if (registration_request->presencemask &
++            OGS_NAS_5GS_REGISTRATION_REQUEST_5GS_UPDATE_TYPE_PRESENT)
++        requested = registration_request->update_type.
++            sms_over_nas_supported ? true : false;
++
++    if (new_procedure) {
++        /* a new Registration Request abandons a deferred accept */
++        amf_ue->sms.accept_pending = false;
++        /* the abandoned Activate may still create the SMSF context */
++        if (amf_ue->sms.activate_xact_id != OGS_INVALID_POOL_ID &&
++                !amf_ue->sms.active)
++            amf_ue->sms.uncertain = true;
++        amf_ue->sms.activate_xact_id = OGS_INVALID_POOL_ID;
++        sms_watchdog_stop(amf_ue);
++        sms_restore_n2(amf_ue, true);
++        amf_ue->sms.attempted = false;
++        if (amf_ue->nas.registration.value ==
++                OGS_NAS_5GS_REGISTRATION_TYPE_INITIAL)
++            amf_ue->sms.reactivate = true;
++    }
++
++    if (requested != amf_ue->sms.requested)
++        ogs_info("[%s] SMS over NAS %s by UE", amf_ue->supi ? amf_ue->supi :
++                amf_ue->suci, requested ? "requested" : "not requested");
++    amf_ue->sms.requested = requested;
++}
++
++bool amf_sms_registration_accept_gate(amf_ue_t *amf_ue)
++{
++    ogs_assert(amf_ue);
++
++    if (!amf_self()->sms_over_nas) {
++        amf_ue->sms.allowed = false;
++        return false;
++    }
++
++    if (amf_ue->sms.accept_pending)
++        return true;
++
++    if (amf_ue->sms.requested && !amf_ue->sms.attempted &&
++            (!amf_ue->sms.active || amf_ue->sms.reactivate)) {
++        amf_ue->sms.attempted = true;
++        if (sms_send(amf_ue, SMS_OP_ACTIVATE, sms_build_activate, NULL,
++                    &amf_ue->sms.activate_xact_id) == OGS_OK) {
++            ogs_info("[%s] Nsmsf_SMService_Activate sent, "
++                    "Registration Accept deferred", amf_ue->supi);
++            amf_ue->sms.accept_pending = true;
++            sms_hold_n2(amf_ue);
++            sms_watchdog_start(amf_ue);
++            return true;
++        }
++        amf_ue->sms.activate_xact_id = OGS_INVALID_POOL_ID;
++        amf_ue->sms.active = false;
++    } else if (!amf_ue->sms.requested &&
++            (amf_ue->sms.active || amf_ue->sms.uncertain)) {
++        if (sms_send(amf_ue, SMS_OP_DEACTIVATE,
++                    sms_build_deactivate, NULL, NULL) == OGS_OK)
++            ogs_info("[%s] Nsmsf_SMService_Deactivate sent "
++                    "(SMS no longer requested)", amf_ue->supi);
++        amf_ue->sms.active = false;
++        amf_ue->sms.uncertain = false;
++    }
++
++    amf_ue->sms.allowed = amf_ue->sms.requested && amf_ue->sms.active;
++    return false;
++}
++
++static void sms_activate_done(amf_ue_t *amf_ue, int status)
++{
++    int r;
++    /* TS 29.540 5.2.2.2.2: 201 created, 204 updated */
++    bool ok = (status == OGS_SBI_HTTP_STATUS_CREATED ||
++            status == OGS_SBI_HTTP_STATUS_NO_CONTENT);
++
++    amf_ue->sms.active = ok;
++    if (ok)
++        amf_ue->sms.uncertain = false;
++    else if (status == OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT)
++        amf_ue->sms.uncertain = true;   /* outcome unknown */
++    amf_ue->sms.reactivate = false;
++    ogs_info("[%s] Nsmsf_SMService_Activate -> %d: SMS over NAS %s",
++            amf_ue->supi, status, ok ? "allowed" : "not allowed");
++
++    if (!amf_ue->sms.accept_pending)
++        return;
++
++    amf_ue->sms.accept_pending = false;
++    sms_restore_n2(amf_ue, false);
++    r = nas_5gs_send_registration_accept(amf_ue);
++    ogs_expect(r == OGS_OK);
++    AMF_UE_CLEAR_N2_TRANSFER(amf_ue, pdu_session_resource_setup_request);
++}
++
++void amf_sms_ue_deregistered(amf_ue_t *amf_ue)
++{
++    ogs_assert(amf_ue);
++
++    sms_mt_guard_stop(amf_ue);
++    sms_reachind_reply(amf_ue, false);
++    sms_fail_pending_n1(amf_ue, "Deregistered");
++    amf_ue->sms.accept_pending = false;
++    /* an Activate in flight may have created the SMSF context: undo it */
++    if (amf_ue->sms.activate_xact_id != OGS_INVALID_POOL_ID)
++        amf_ue->sms.uncertain = true;
++    amf_ue->sms.activate_xact_id = OGS_INVALID_POOL_ID;
++    sms_watchdog_stop(amf_ue);
++    sms_restore_n2(amf_ue, true);
++    amf_ue->sms.requested = false;
++    amf_ue->sms.allowed = false;
++
++    if ((amf_ue->sms.active || amf_ue->sms.uncertain) && amf_ue->supi) {
++        if (sms_send(amf_ue, SMS_OP_DEACTIVATE,
++                    sms_build_deactivate, NULL, NULL) == OGS_OK)
++            ogs_info("[%s] Nsmsf_SMService_Deactivate sent (deregistered)",
++                    amf_ue->supi);
++    }
++    amf_ue->sms.active = false;
++    amf_ue->sms.uncertain = false;
++}
++
++void amf_sms_ue_remove(amf_ue_t *amf_ue)
++{
++    ogs_sbi_xact_t *xact = NULL, *next_xact = NULL;
++
++    ogs_assert(amf_ue);
++
++    /*
++     * The requests are already on the wire; drop the transactions so a
++     * late answer finds no xact instead of a freed UE SBI object.
++     */
++    ogs_list_for_each_safe(&amf_ue->sbi.xact_list, next_xact, xact) {
++        if (xact->service_name == OpenAPI_service_name_nsmsf_sms)
++            ogs_sbi_xact_remove(xact);
++    }
++
++    if (amf_ue->sms.watchdog)
++        ogs_timer_delete(amf_ue->sms.watchdog);
++    amf_ue->sms.watchdog = NULL;
++    if (amf_ue->sms.mt_guard)
++        ogs_timer_delete(amf_ue->sms.mt_guard);
++    amf_ue->sms.mt_guard = NULL;
++
++    if (amf_ue->sms.active)
++        ogs_warn("[%s] UE context removed with SMSF context active",
++                amf_ue->supi);
++    sms_reachind_reply(amf_ue, false);
++    sms_fail_pending_n1(amf_ue, "UE context removed");
++    if (amf_ue->sms.notify.client)
++        ogs_sbi_client_remove(amf_ue->sms.notify.client);
++    amf_ue->sms.notify.client = NULL;
++}
++
++/*********************************************************************
++ * MO SMS (TS 23.502 4.13.3.3, TS 24.501 5.4.5.2.3 b / 5.4.5.2.5 b)
++ *********************************************************************/
++
++int amf_sms_handle_uplink(amf_ue_t *amf_ue,
++        ogs_nas_payload_container_t *payload_container)
++{
++    ogs_pkbuf_t *sms = NULL;
++    int rv;
++
++    ogs_assert(amf_ue);
++    ogs_assert(payload_container);
++
++    if (!amf_ue->sms.active) {
++        /* 5.4.5.2.5 b): no SMSF associated with the UE - abort */
++        ogs_warn("[%s] UL NAS transport (SMS) without SMSF context: "
++                "dropped", amf_ue->supi);
++        return OGS_OK;
++    }
++
++    sms = ogs_pkbuf_alloc(NULL, payload_container->length);
++    ogs_assert(sms);
++    ogs_pkbuf_put_data(sms,
++            payload_container->buffer, payload_container->length);
++
++    ogs_info("[%s] UL NAS transport (SMS, %d bytes) -> "
++            "Nsmsf_SMService_UplinkSMS", amf_ue->supi, sms->len);
++    rv = sms_send(amf_ue, SMS_OP_UPLINK, sms_build_uplink, sms, NULL);
++    ogs_pkbuf_free(sms);
++    if (rv != OGS_OK)
++        ogs_warn("[%s] UplinkSMS not sent: dropped (5.4.5.2.5 b)",
++                amf_ue->supi);
++
++    return OGS_OK;
++}
++
++/*********************************************************************
++ * Nsmsf responses
++ *********************************************************************/
++
++bool amf_sms_is_nsmsf_response(ogs_sbi_response_t *response)
++{
++    return response && response->h.uri &&
++        strstr(response->h.uri, "/" SMS_API_ROOT_SERVICE "/") != NULL;
++}
++
++static void sms_xact_done(ogs_sbi_xact_t *xact, int status)
++{
++    amf_ue_t *amf_ue = NULL;
++    ogs_pool_id_t ue_id = xact->sbi_object_id;
++    ogs_pool_id_t xact_id = xact->id;
++    int op = xact->state;
++
++    /* amf_sms_ue_remove() drops these transactions with their UE */
++    ogs_sbi_xact_remove(xact);
++
++    amf_ue = amf_ue_find_by_id(ue_id);
++    if (!amf_ue) {
++        ogs_warn("Nsmsf answer %d for removed UE (op %d)", status, op);
++        return;
++    }
++
++    switch (op) {
++    case SMS_OP_ACTIVATE:
++        if (xact_id == amf_ue->sms.activate_xact_id) {
++            amf_ue->sms.activate_xact_id = OGS_INVALID_POOL_ID;
++            sms_watchdog_stop(amf_ue);
++            sms_activate_done(amf_ue, status);
++        } else if (status == OGS_SBI_HTTP_STATUS_CREATED ||
++                status == OGS_SBI_HTTP_STATUS_NO_CONTENT) {
++            /* answer to an abandoned registration or after deregistration */
++            if (amf_ue->sms.requested) {
++                /* does not grant SMS: only the current Activate does */
++                ogs_info("[%s] obsolete Activate -> %d: noted",
++                        amf_ue->supi, status);
++                if (!amf_ue->sms.active)
++                    amf_ue->sms.uncertain = true;
++            } else {
++                ogs_info("[%s] obsolete Activate -> %d: undoing",
++                        amf_ue->supi, status);
++                amf_ue->sms.uncertain = false;
++                if (sms_send(amf_ue, SMS_OP_DEACTIVATE,
++                            sms_build_deactivate, NULL, NULL) != OGS_OK)
++                    ogs_warn("[%s] Deactivate not sent", amf_ue->supi);
++            }
++        } else {
++            ogs_info("[%s] obsolete Activate -> %d: ignored",
++                    amf_ue->supi, status);
++        }
++        break;
++    case SMS_OP_DEACTIVATE:
++        if (status == OGS_SBI_HTTP_STATUS_NO_CONTENT)
++            ogs_info("[%s] Nsmsf_SMService_Deactivate -> 204",
++                    amf_ue->supi);
++        else
++            ogs_warn("[%s] Nsmsf_SMService_Deactivate -> %d",
++                    amf_ue->supi, status);
++        break;
++    case SMS_OP_UPLINK:
++        if (status == OGS_SBI_HTTP_STATUS_OK)
++            ogs_info("[%s] Nsmsf_SMService_UplinkSMS -> 200", amf_ue->supi);
++        else
++            ogs_warn("[%s] Nsmsf_SMService_UplinkSMS -> %d: SMS dropped",
++                    amf_ue->supi, status);
++        break;
++    default:
++        ogs_error("[%s] unknown Nsmsf op %d", amf_ue->supi, op);
++    }
++}
++
++void amf_sms_handle_nsmsf_response(
++        ogs_sbi_response_t *response, ogs_pool_id_t xact_id)
++{
++    ogs_sbi_xact_t *xact = NULL;
++
++    ogs_assert(response);
++
++    if (xact_id < OGS_MIN_POOL_ID || xact_id > OGS_MAX_POOL_ID) {
++        ogs_error("Nsmsf response without transaction");
++        return;
++    }
++    xact = ogs_sbi_xact_find_by_id(xact_id);
++    if (!xact) {
++        /* CLIENT_WAIT timer already handled it */
++        ogs_warn("Nsmsf transaction already removed [%d]", xact_id);
++        return;
++    }
++    sms_xact_done(xact, response->status);
++}
++
++void amf_sms_handle_nsmsf_timeout(ogs_sbi_xact_t *xact)
++{
++    ogs_assert(xact);
++    ogs_warn("Nsmsf request timed out (op %d)", xact->state);
++    sms_xact_done(xact, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT);
++}
++
++/*
++ * No SMSF found (NRF discovery failed or returned no instance). The
++ * request was never sent, so the SMSF holds no context: Activate ends as
++ * "SMS not allowed" and the registration continues (TS 23.502 4.13.3.1).
++ */
++void amf_sms_handle_discovery_failure(ogs_sbi_xact_t *xact)
++{
++    ogs_assert(xact);
++    ogs_assert(xact->service_name == OpenAPI_service_name_nsmsf_sms);
++    ogs_warn("Nsmsf discovery failed (op %d)", xact->state);
++    sms_xact_done(xact, OGS_SBI_HTTP_STATUS_SERVICE_UNAVAILABLE);
++}
++
++/*********************************************************************
++ * MT SMS
++ *********************************************************************/
++
++void amf_sms_ue_connected(amf_ue_t *amf_ue)
++{
++    int r;
++
++    ogs_assert(amf_ue);
++
++    sms_mt_guard_stop(amf_ue);
++    sms_reachind_reply(amf_ue, true);
++
++    if (amf_ue->sms.pending_n1) {
++        r = sms_send_downlink(amf_ue, amf_ue->sms.pending_n1);
++        if (r == OGS_OK)
++            sms_clear_pending_n1(amf_ue);
++        else
++            /* the SMSF was told 202: report the failure instead */
++            sms_fail_pending_n1(amf_ue, "DL NAS transport failed");
++    }
++}
++
++void amf_sms_paging_failed(amf_ue_t *amf_ue)
++{
++    ogs_assert(amf_ue);
++
++    sms_mt_guard_stop(amf_ue);
++    sms_reachind_reply(amf_ue, false);
++    sms_fail_pending_n1(amf_ue, "Paging failed");
++}
++
++static amf_ue_t *sms_find_ue(const char *ue_context_id)
++{
++    amf_ue_t *amf_ue = NULL;
++
++    if (!ue_context_id)
++        return NULL;
++    amf_ue = amf_ue_find_by_supi((char *)ue_context_id);
++    if (amf_ue)
++        return amf_ue;
++    /* 5g-guti / other ueContextId forms are not supported */
++    return NULL;
++}
++
++typedef enum {
++    SMS_UE_NOT_REGISTERED = 0,
++    SMS_UE_REGISTERING,     /* registration procedure ongoing */
++    SMS_UE_REGISTERED,
++} sms_ue_state_e;
++
++static sms_ue_state_e sms_ue_state(amf_ue_t *amf_ue)
++{
++    if (OGS_FSM_CHECK(&amf_ue->sm, gmm_state_registered))
++        return amf_ue->sms.accept_pending ?
++            SMS_UE_REGISTERING : SMS_UE_REGISTERED;
++    if (OGS_FSM_CHECK(&amf_ue->sm, gmm_state_authentication) ||
++        OGS_FSM_CHECK(&amf_ue->sm, gmm_state_security_mode) ||
++        OGS_FSM_CHECK(&amf_ue->sm, gmm_state_initial_context_setup))
++        return SMS_UE_REGISTERING;
++    return SMS_UE_NOT_REGISTERED;
++}
++
++/* page the UE; returns false when no gNB could be paged */
++static bool sms_page(amf_ue_t *amf_ue)
++{
++    int r;
++
++    if (amf_ue->t3513.pkbuf && amf_ue->t3513.timer->running)
++        return true; /* paging already ongoing */
++
++    r = ngap_send_paging(amf_ue);
++    if (r != OGS_OK) {
++        ogs_error("[%s] Paging failed to start [%d]", amf_ue->supi, r);
++        return false;
++    }
++    return true;
++}
++
++bool amf_sms_is_namf_mt(ogs_sbi_request_t *request)
++{
++    return request && request->h.uri &&
++        strstr(request->h.uri, "/" NAMF_MT_SERVICE "/") != NULL;
++}
++
++/* TS 29.518 5.5.2.2 / 6.3.3.3.3.1 PUT .../ue-contexts/{ueContextId}/ue-reachind */
++void amf_sms_handle_namf_mt(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request)
++{
++    ogs_sbi_message_t message;
++    amf_ue_t *amf_ue = NULL;
++    cJSON *root = NULL, *item = NULL;
++    bool reachable_requested = false;
++
++    ogs_assert(stream);
++    ogs_assert(request);
++
++    if (ogs_sbi_parse_header(&message, &request->h) != OGS_OK) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_BAD_REQUEST, NULL,
++                "cannot parse HTTP header", NULL, NULL));
++        return;
++    }
++
++    if (!message.h.api.version ||
++            strcmp(message.h.api.version, OGS_SBI_API_V1) != 0) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_BAD_REQUEST, &message,
++                "Not supported version", NULL, NULL));
++        return;
++    }
++
++    if (!message.h.resource.component[0] ||
++            strcmp(message.h.resource.component[0],
++                OGS_SBI_RESOURCE_NAME_UE_CONTEXTS) != 0 ||
++            !message.h.resource.component[1] ||
++            !message.h.resource.component[2] ||
++            strcmp(message.h.resource.component[2],
++                NAMF_MT_RES_REACHIND) != 0) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_NOT_FOUND, &message,
++                "Unknown resource", NULL, NULL));
++        return;
++    }
++
++    if (!message.h.method ||
++            strcmp(message.h.method, OGS_SBI_HTTP_METHOD_PUT) != 0) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_METHOD_NOT_ALLOWED, &message,
++                "Invalid HTTP method", message.h.method, NULL));
++        return;
++    }
++
++    if (request->http.content && request->http.content_length) {
++        char *body = ogs_strndup(request->http.content,
++                request->http.content_length);
++        ogs_assert(body);
++        root = cJSON_Parse(body);
++        ogs_free(body);
++    }
++    if (root) {
++        item = cJSON_GetObjectItemCaseSensitive(root, "reachability");
++        if (cJSON_IsString(item) && item->valuestring &&
++                strcmp(item->valuestring, "REACHABLE") == 0)
++            reachable_requested = true;
++        cJSON_Delete(root);
++    }
++    if (!reachable_requested) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_BAD_REQUEST, &message,
++                "EnableUeReachabilityReqData.reachability must be REACHABLE",
++                NULL, "MANDATORY_IE_INCORRECT"));
++        return;
++    }
++
++    amf_ue = sms_find_ue(message.h.resource.component[1]);
++    if (!amf_ue) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_NOT_FOUND, &message,
++                "UE context not found", message.h.resource.component[1],
++                "CONTEXT_NOT_FOUND"));
++        return;
++    }
++
++    switch (sms_ue_state(amf_ue)) {
++    case SMS_UE_NOT_REGISTERED:
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_NOT_FOUND, &message,
++                "UE not registered", amf_ue->supi, "CONTEXT_NOT_FOUND"));
++        return;
++    case SMS_UE_REGISTERING:
++        /* TS 29.518 Table 6.3.3.2.3.1-3 */
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_CONFLICT, &message,
++                "Registration ongoing", amf_ue->supi,
++                "TEMPORARY_REJECT_REGISTRATION_ONGOING"));
++        return;
++    default:
++        break;
++    }
++
++    if (CM_CONNECTED(amf_ue)) {
++        ran_ue_t *ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
++        ogs_info("[%s] Namf_MT EnableUEReachability: CM-CONNECTED "
++                "AMF_UE_NGAP_ID[%lld]", amf_ue->supi,
++                ran_ue ? (long long)ran_ue->amf_ue_ngap_id : -1LL);
++        sms_send_json(stream, OGS_SBI_HTTP_STATUS_OK,
++                "{\"reachability\":\"REACHABLE\"}", NULL);
++        return;
++    }
++
++    if (amf_ue->sms.reachind_stream_id != OGS_INVALID_POOL_ID &&
++            ogs_sbi_stream_find_by_id(amf_ue->sms.reachind_stream_id)) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_CONFLICT, &message,
++                "EnableUEReachability already pending", amf_ue->supi,
++                NULL));
++        return;
++    }
++
++    if (!sms_page(amf_ue)) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT, &message,
++                "Paging failed", amf_ue->supi, "UE_NOT_RESPONDING"));
++        return;
++    }
++
++    ogs_info("[%s] Namf_MT EnableUEReachability: CM-IDLE, paging",
++            amf_ue->supi);
++    amf_ue->sms.reachind_stream_id = ogs_sbi_id_from_stream(stream);
++    sms_mt_guard_start(amf_ue);
++}
++
++/* TS 29.518 5.2.2.3.1 N1N2MessageTransfer, N1 message class SMS */
++int amf_sms_handle_n1_n2_message_transfer(
++        ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg)
++{
++    OpenAPI_n1_n2_message_transfer_req_data_t *req = NULL;
++    OpenAPI_ref_to_binary_data_t *content = NULL;
++    OpenAPI_n1_n2_message_transfer_rsp_data_t rsp;
++    ogs_sbi_message_t sendmsg;
++    ogs_sbi_response_t *response = NULL;
++    amf_ue_t *amf_ue = NULL;
++    ogs_pkbuf_t *n1buf = NULL;
++    int status, r;
++
++    ogs_assert(stream);
++    ogs_assert(recvmsg);
++    req = recvmsg->N1N2MessageTransferReqData;
++    ogs_assert(req);
++    ogs_assert(req->n1_message_container);
++
++    content = req->n1_message_container->n1_message_content;
++    if (!content || !content->content_id ||
++            !(n1buf = ogs_sbi_find_part_by_content_id(
++                    recvmsg, content->content_id))) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_BAD_REQUEST, recvmsg,
++                "No N1 SMS content", NULL, "MANDATORY_IE_MISSING"));
++        return OGS_OK;
++    }
++
++    amf_ue = sms_find_ue(recvmsg->h.resource.component[1]);
++    if (!amf_ue) {
++        ogs_assert(true == ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_NOT_FOUND, recvmsg,
++                "UE context not found", recvmsg->h.resource.component[1],
++                "CONTEXT_NOT_FOUND"));
++        return OGS_OK;
++    }
++
++    /* lastMsgIndication is not used: the NAS signalling connection is
++     * released by the normal inactivity handling */
++
++    memset(&rsp, 0, sizeof(rsp));
++    memset(&sendmsg, 0, sizeof(sendmsg));
++
++    switch (sms_ue_state(amf_ue)) {
++    case SMS_UE_NOT_REGISTERED:
++        sms_n1n2_error(stream, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT,
++                "UE not registered", amf_ue->supi, "UE_NOT_REACHABLE");
++        return OGS_OK;
++    case SMS_UE_REGISTERING:
++        /* TS 29.518 5.2.2.3.1.2: 409 during a registration procedure */
++        sms_n1n2_error(stream, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "Registration ongoing", amf_ue->supi,
++                "TEMPORARY_REJECT_REGISTRATION_ONGOING");
++        return OGS_OK;
++    default:
++        break;
++    }
++
++    if (CM_CONNECTED(amf_ue)) {
++        if (!SECURITY_CONTEXT_IS_VALID(amf_ue)) {
++            sms_n1n2_error(stream, OGS_SBI_HTTP_STATUS_CONFLICT,
++                    "No valid NAS security context", amf_ue->supi,
++                    "TEMPORARY_REJECT_REGISTRATION_ONGOING");
++            return OGS_OK;
++        }
++        r = sms_send_downlink(amf_ue, n1buf);
++        if (r != OGS_OK) {
++            ogs_assert(true == ogs_sbi_server_send_error(stream,
++                    OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR, recvmsg,
++                    "DL NAS transport failed", amf_ue->supi, NULL));
++            return OGS_OK;
++        }
++        status = OGS_SBI_HTTP_STATUS_OK;
++        rsp.cause = OpenAPI_n1_n2_message_transfer_cause_N1_N2_TRANSFER_INITIATED;
++    } else if (req->is_skip_ind && req->skip_ind) {
++        /* TS 29.518 5.2.2.3.1.2 case A a): do not page, discard */
++        status = OGS_SBI_HTTP_STATUS_OK;
++        rsp.cause = OpenAPI_n1_n2_message_transfer_cause_N1_MSG_NOT_TRANSFERRED;
++    } else if (amf_ue->sms.pending_n1) {
++        /* one stored MT SMS per UE, paging for it is ongoing */
++        sms_n1n2_error(stream, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "MT SMS paging ongoing", amf_ue->supi,
++                "HIGHER_PRIORITY_REQUEST_ONGOING");
++        return OGS_OK;
++    } else if (amf_ue->t3513.pkbuf && amf_ue->t3513.timer->running &&
++            amf_ue->sms.reachind_stream_id == OGS_INVALID_POOL_ID) {
++        /* paging for another service (e.g. downlink data) is ongoing; the
++         * SMS carries no priority, so it does not override it */
++        sms_n1n2_error(stream, OGS_SBI_HTTP_STATUS_CONFLICT,
++                "Paging ongoing", amf_ue->supi,
++                "HIGHER_PRIORITY_REQUEST_ONGOING");
++        return OGS_OK;
++    } else {
++        ogs_sbi_server_t *server = NULL;
++        ogs_sbi_header_t header;
++
++        if (!sms_page(amf_ue)) {
++            sms_n1n2_error(stream, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT,
++                    "Paging failed", amf_ue->supi, "UE_NOT_REACHABLE");
++            return OGS_OK;
++        }
++
++        server = ogs_sbi_server_from_stream(stream);
++        ogs_assert(server);
++        memset(&header, 0, sizeof(header));
++        header.service.name = (char *)OpenAPI_service_name_ToString(
++                OpenAPI_service_name_namf_comm);
++        header.api.version = (char *)OGS_SBI_API_V1;
++        header.resource.component[0] =
++            (char *)OGS_SBI_RESOURCE_NAME_UE_CONTEXTS;
++        header.resource.component[1] = amf_ue->supi;
++        header.resource.component[2] =
++            (char *)OGS_SBI_RESOURCE_NAME_N1_N2_MESSAGES;
++        header.resource.component[3] = (char *)SMS_CONTENT_ID;
++
++        sms_clear_pending_n1(amf_ue);
++        amf_ue->sms.pending_n1 = ogs_pkbuf_copy(n1buf);
++        ogs_assert(amf_ue->sms.pending_n1);
++        amf_ue->sms.n1_location = ogs_sbi_server_uri(server, &header);
++        ogs_assert(amf_ue->sms.n1_location);
++        if (req->n1n2_failure_txf_notif_uri &&
++                sms_setup_notify_client(amf_ue,
++                    req->n1n2_failure_txf_notif_uri)) {
++            amf_ue->sms.notify_uri =
++                ogs_strdup(req->n1n2_failure_txf_notif_uri);
++            ogs_assert(amf_ue->sms.notify_uri);
++        }
++
++        sms_mt_guard_start(amf_ue);
++        ogs_info("[%s] N1N2MessageTransfer (SMS): CM-IDLE, stored, paging",
++                amf_ue->supi);
++        status = OGS_SBI_HTTP_STATUS_ACCEPTED;
++        rsp.cause = OpenAPI_n1_n2_message_transfer_cause_ATTEMPTING_TO_REACH_UE;
++        sendmsg.http.location = amf_ue->sms.n1_location;
++    }
++
++    sendmsg.N1N2MessageTransferRspData = &rsp;
++    response = ogs_sbi_build_response(&sendmsg, status);
++    ogs_assert(response);
++    ogs_assert(true == ogs_sbi_server_send_response(stream, response));
++
++    return OGS_OK;
++}
+diff --git a/src/amf/amf-sms.h b/src/amf/amf-sms.h
+new file mode 100644
+index 000000000..325e6ab62
+--- /dev/null
++++ b/src/amf/amf-sms.h
+@@ -0,0 +1,66 @@
++/*
++ * AMF as SMSF client (SMS over NAS)
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ *
++ * TS 23.502 4.13.3, TS 29.540 (Nsmsf_SMService, consumer side),
++ * TS 29.518 (Namf_Communication N1N2MessageTransfer for N1 SMS,
++ * Namf_MT EnableUEReachability), TS 24.501 5.4.5.
++ */
++
++#ifndef AMF_SMS_H
++#define AMF_SMS_H
++
++#include "context.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Registration Request seen (new_procedure) or its full IEs decoded */
++void amf_sms_registration_request(amf_ue_t *amf_ue,
++        ogs_nas_5gs_registration_request_t *registration_request,
++        bool new_procedure);
++
++/*
++ * Called by nas_5gs_send_registration_accept() before it builds the accept.
++ * Returns true when the accept is deferred until Nsmsf Activate answers.
++ */
++bool amf_sms_registration_accept_gate(amf_ue_t *amf_ue);
++
++/* UE is CM-CONNECTED again (Service Accept / Registration Accept sent) */
++void amf_sms_ue_connected(amf_ue_t *amf_ue);
++/* T3513 paging gave up */
++void amf_sms_paging_failed(amf_ue_t *amf_ue);
++/* UE entered 5GMM-DEREGISTERED */
++void amf_sms_ue_deregistered(amf_ue_t *amf_ue);
++/* UE context is being removed */
++void amf_sms_ue_remove(amf_ue_t *amf_ue);
++
++/* UL NAS TRANSPORT, payload container type SMS */
++int amf_sms_handle_uplink(amf_ue_t *amf_ue,
++        ogs_nas_payload_container_t *payload_container);
++
++/* Nsmsf client side */
++bool amf_sms_is_nsmsf_response(ogs_sbi_response_t *response);
++void amf_sms_handle_nsmsf_response(
++        ogs_sbi_response_t *response, ogs_pool_id_t xact_id);
++void amf_sms_handle_nsmsf_timeout(ogs_sbi_xact_t *xact);
++/* no SMSF discovered: SMS not allowed, never a Registration Reject */
++void amf_sms_handle_discovery_failure(ogs_sbi_xact_t *xact);
++
++/* Namf_MT server side (lib/sbi cannot parse it, handled from raw request) */
++bool amf_sms_is_namf_mt(ogs_sbi_request_t *request);
++void amf_sms_handle_namf_mt(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request);
++
++/* N1N2MessageTransfer with n1MessageClass SMS; always answers the stream */
++int amf_sms_handle_n1_n2_message_transfer(
++        ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* AMF_SMS_H */
+diff --git a/src/amf/context.c b/src/amf/context.c
+index 1035cf7b9..ed6294865 100644
+--- a/src/amf/context.c
++++ b/src/amf/context.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "ngap-path.h"
++#include "amf-sms.h"
+ 
+ static amf_context_t self;
+ 
+@@ -1065,6 +1066,9 @@ int amf_context_parse_config(void)
+                         } else
+                             ogs_warn("unknown key `%s`", time_key);
+                     }
++                } else if (!strcmp(amf_key, "sms_over_nas")) {
++                    /* 2.8.0's ogs_yaml_iter_bool() has no error result */
++                    self.sms_over_nas = ogs_yaml_iter_bool(&amf_iter);
+                 } else if (!strcmp(amf_key, "default")) {
+                     /* handle config in sbi library */
+                 } else if (!strcmp(amf_key, "sbi")) {
+@@ -1712,6 +1716,8 @@ void amf_ue_remove(amf_ue_t *amf_ue)
+ 
+     amf_ue_fsm_fini(amf_ue);
+ 
++    amf_sms_ue_remove(amf_ue);
++
+     /* Clear Paging Info */
+     AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+ 
+@@ -2516,6 +2522,8 @@ void amf_sess_remove(amf_sess_t *sess)
+ 
+     if (sess->payload_container)
+         ogs_pkbuf_free(sess->payload_container);
++    if (sess->sms_held_n2)
++        ogs_pkbuf_free(sess->sms_held_n2);
+     if (sess->dnn)
+         ogs_free(sess->dnn);
+ 
+diff --git a/src/amf/context.h b/src/amf/context.h
+index 77997bcce..a6d15d34d 100644
+--- a/src/amf/context.h
++++ b/src/amf/context.h
+@@ -130,6 +130,9 @@ typedef struct amf_context_s {
+         } t3502, t3512;
+     } time;
+ 
++    /* SMS over NAS with an external SMSF (amf-sms.c); off: as upstream */
++    bool sms_over_nas;
++
+ } amf_context_t;
+ 
+ typedef struct amf_gnb_s {
+@@ -705,6 +708,27 @@ struct amf_ue_s {
+     } explict_de_registered;
+ 
+     ogs_list_t      sess_list;
++
++    /* SMS over NAS (TS 23.502 4.13.3), see amf-sms.c */
++    struct {
++        bool requested;      /* 5GS update type: SMS over NAS supported */
++        bool attempted;      /* Activate tried in this registration */
++        bool reactivate;     /* initial registration: Activate again */
++        bool active;         /* SMSF holds a UE SMS context */
++        bool uncertain;      /* SMSF may hold one anyway (late/obsolete PUT) */
++        bool allowed;        /* value sent in Registration Accept */
++        bool accept_pending; /* Registration Accept waits for Activate */
++        ogs_pool_id_t activate_xact_id;   /* the Activate the gate waits for */
++        ogs_timer_t *watchdog;            /* bounds that wait */
++        ogs_timer_t *mt_guard;            /* bounds pending MT work */
++        ogs_pool_id_t reachind_stream_id; /* pending EnableUEReachability */
++        ogs_pkbuf_t *pending_n1;          /* MT SMS stored while paging */
++        char *n1_location;
++        char *notify_uri;
++        struct {
++            ogs_sbi_client_t *client;     /* n1n2FailureTxfNotifURI */
++        } notify;
++    } sms;
+ };
+ 
+ typedef struct amf_sess_s {
+@@ -802,6 +826,8 @@ typedef struct amf_sess_s {
+         ogs_pkbuf_t *handover_request;
+         ogs_pkbuf_t *handover_command;
+     } transfer;
++    /* N2 transfer held while Registration Accept waits */
++    ogs_pkbuf_t *sms_held_n2;
+ #define AMF_SESS_STORE_N2_TRANSFER(__sESS, __n2Type, __n2Buf) \
+     do { \
+         ogs_assert(__sESS); \
+diff --git a/src/amf/gmm-build.c b/src/amf/gmm-build.c
+index 9bf003ec1..a4cd2a254 100644
+--- a/src/amf/gmm-build.c
++++ b/src/amf/gmm-build.c
+@@ -67,6 +67,9 @@ ogs_pkbuf_t *gmm_build_registration_accept(amf_ue_t *amf_ue)
+     /* Registration Result */
+     registration_result->length = 1;
+     registration_result->value = amf_ue->nas.access_type;
++    /* set only after a successful Nsmsf Activate */
++    registration_result->sms_over_nas_transport_allowed =
++        amf_ue->sms.allowed ? 1 : 0;
+ 
+     /* Set GUTI */
+     if (amf_ue->next.m_tmsi) {
+diff --git a/src/amf/gmm-handler.c b/src/amf/gmm-handler.c
+index fa01e53f2..f729cb069 100644
+--- a/src/amf/gmm-handler.c
++++ b/src/amf/gmm-handler.c
+@@ -24,6 +24,7 @@
+ #include "sbi-path.h"
+ 
+ #include "gmm-handler.h"
++#include "amf-sms.h"
+ 
+ #undef OGS_LOG_DOMAIN
+ #define OGS_LOG_DOMAIN __gmm_log_domain
+@@ -283,6 +284,8 @@ ogs_nas_5gmm_cause_t gmm_handle_registration_request(amf_ue_t *amf_ue,
+      *   Clear N2 Transfer
+      *   Clear Timer and Message
+      */
++    amf_sms_registration_request(amf_ue, registration_request, true);
++
+     AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+     AMF_UE_CLEAR_N2_TRANSFER(amf_ue, pdu_session_resource_setup_request);
+     AMF_UE_CLEAR_5GSM_MESSAGE(amf_ue);
+@@ -415,6 +418,8 @@ ogs_nas_5gmm_cause_t gmm_handle_registration_update(
+                 &registration_request->nas_message_container);
+     }
+ 
++    amf_sms_registration_request(amf_ue, registration_request, false);
++
+     if (registration_request->presencemask &
+             OGS_NAS_5GS_REGISTRATION_REQUEST_5GMM_CAPABILITY_PRESENT) {
+         ogs_nas_5gmm_capability_t *gmm_capability =
+@@ -1225,6 +1230,11 @@ int gmm_handle_ul_nas_transport(ran_ue_t *ran_ue, amf_ue_t *amf_ue,
+         return OGS_ERROR;
+     }
+ 
++    /* TS 24.501 5.4.5.2.3 b) SMS goes to the SMSF */
++    if (amf_self()->sms_over_nas &&
++            payload_container_type->value == OGS_NAS_PAYLOAD_CONTAINER_SMS)
++        return amf_sms_handle_uplink(amf_ue, payload_container);
++
+     if ((ul_nas_transport->presencemask &
+         OGS_NAS_5GS_UL_NAS_TRANSPORT_PDU_SESSION_ID_PRESENT) == 0) {
+         ogs_error("[%s] No PDU session ID", amf_ue->supi);
+diff --git a/src/amf/gmm-sm.c b/src/amf/gmm-sm.c
+index fbedd4518..cd257d8d9 100644
+--- a/src/amf/gmm-sm.c
++++ b/src/amf/gmm-sm.c
+@@ -31,6 +31,7 @@
+ #include "sbi-path.h"
+ #include "amf-sm.h"
+ #include "namf-build.h"
++#include "amf-sms.h"
+ 
+ #undef OGS_LOG_DOMAIN
+ #define OGS_LOG_DOMAIN __gmm_log_domain
+@@ -106,6 +107,7 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
+ 
+     switch (e->h.id) {
+     case OGS_FSM_ENTRY_SIG:
++        amf_sms_ue_deregistered(amf_ue);
+         AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+         AMF_UE_CLEAR_N2_TRANSFER(amf_ue, pdu_session_resource_setup_request);
+         AMF_UE_CLEAR_5GSM_MESSAGE(amf_ue);
+@@ -209,6 +211,7 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
+             }
+ 
+             /* Stop Paging */
++            amf_sms_paging_failed(amf_ue);
+             AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+             AMF_UE_CLEAR_N2_TRANSFER(
+                     amf_ue, pdu_session_resource_setup_request);
+@@ -938,6 +941,7 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
+                     }
+                 }
+ 
++                amf_sms_paging_failed(amf_ue);
+                 AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+                 AMF_UE_CLEAR_N2_TRANSFER(
+                         amf_ue, pdu_session_resource_setup_request);
+@@ -1030,6 +1034,7 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
+             }
+ 
+             /* Stop Paging */
++            amf_sms_paging_failed(amf_ue);
+             AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+             AMF_UE_CLEAR_N2_TRANSFER(
+                     amf_ue, pdu_session_resource_setup_request);
+@@ -3355,6 +3360,9 @@ void gmm_state_ue_context_will_remove(ogs_fsm_t *s, amf_event_t *e)
+ 
+     switch (e->h.id) {
+     case OGS_FSM_ENTRY_SIG:
++        /* implicit/network de-registration ends here without passing
++         * 5GMM-DEREGISTERED: tell the SMSF (TS 23.502 4.2.2.3) */
++        amf_sms_ue_deregistered(amf_ue);
+         amf_ue_remove(amf_ue);
+         break;
+ 
+diff --git a/src/amf/meson.build b/src/amf/meson.build
+index e626fb929..376d16aac 100644
+--- a/src/amf/meson.build
++++ b/src/amf/meson.build
+@@ -42,6 +42,7 @@ libamf_sources = files('''
+ 
+     namf-build.c
+     namf-handler.c
++    amf-sms.c
+     namf-oam.c
+     sbi-path.c
+ 
+diff --git a/src/amf/namf-handler.c b/src/amf/namf-handler.c
+index 337d6e45e..7fae26fa5 100644
+--- a/src/amf/namf-handler.c
++++ b/src/amf/namf-handler.c
+@@ -23,6 +23,7 @@
+ #include "nas-path.h"
+ #include "ngap-path.h"
+ #include "sbi-path.h"
++#include "amf-sms.h"
+ 
+ int amf_namf_comm_handle_n1_n2_message_transfer(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg)
+@@ -65,6 +66,13 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
+         return OGS_ERROR;
+     }
+ 
++    /* N1 SMS from the SMSF (TS 29.518 5.2.2.3.1) */
++    if (amf_self()->sms_over_nas &&
++        N1N2MessageTransferReqData->n1_message_container &&
++        N1N2MessageTransferReqData->n1_message_container->n1_message_class ==
++            OpenAPI_n1_message_class_SMS)
++        return amf_sms_handle_n1_n2_message_transfer(stream, recvmsg);
++
+     if (N1N2MessageTransferReqData->is_pdu_session_id == false) {
+         ogs_error("No PDU Session Identity");
+         return OGS_ERROR;
+diff --git a/src/amf/nas-path.c b/src/amf/nas-path.c
+index 5c94993a5..77b546833 100644
+--- a/src/amf/nas-path.c
++++ b/src/amf/nas-path.c
+@@ -21,6 +21,7 @@
+ #include "ngap-build.h"
+ #include "gmm-build.h"
+ #include "nas-path.h"
++#include "amf-sms.h"
+ 
+ int nas_5gs_send_to_gnb(amf_ue_t *amf_ue, ogs_pkbuf_t *pkbuf)
+ {
+@@ -92,6 +93,10 @@ int nas_5gs_send_registration_accept(amf_ue_t *amf_ue)
+ 
+     ogs_debug("[%s] Registration accept", amf_ue->supi);
+ 
++    /* Nsmsf_SMService_Activate before the accept */
++    if (!amf_ue->t3550.pkbuf && amf_sms_registration_accept_gate(amf_ue))
++        return OGS_OK;
++
+     if (amf_ue->next.m_tmsi) {
+         if (amf_ue->t3550.pkbuf) {
+             gmmbuf = amf_ue->t3550.pkbuf;
+@@ -176,6 +181,9 @@ int nas_5gs_send_registration_accept(amf_ue_t *amf_ue)
+         }
+     }
+ 
++    if (rv == OGS_OK)
++        amf_sms_ue_connected(amf_ue);
++
+     return rv;
+ }
+ 
+@@ -302,6 +310,9 @@ int nas_5gs_send_service_accept(amf_ue_t *amf_ue)
+         }
+     }
+ 
++    if (rv == OGS_OK)
++        amf_sms_ue_connected(amf_ue);
++
+     return rv;
+ }
+ 
+diff --git a/src/amf/nnrf-handler.c b/src/amf/nnrf-handler.c
+index 1ab756c53..ecbb1650e 100644
+--- a/src/amf/nnrf-handler.c
++++ b/src/amf/nnrf-handler.c
+@@ -21,6 +21,7 @@
+ #include "nas-path.h"
+ #include "ngap-path.h"
+ #include "nnrf-handler.h"
++#include "amf-sms.h"
+ 
+ 
+ static bool amf_nnrf_try_old_amf_discovery_fallback(
+@@ -202,6 +203,11 @@ void amf_nnrf_handle_nf_discover(
+     nf_instance = ogs_sbi_nf_instance_find_by_discovery_param(
+                     target_nf_type, requester_nf_type, discovery_option);
+     if (!nf_instance) {
++        if (service_name == OpenAPI_service_name_nsmsf_sms) {
++            /* SMS over NAS is optional: no SMSF never rejects the UE */
++            amf_sms_handle_discovery_failure(xact);
++            return;
++        }
+         ogs_sbi_xact_remove(xact);
+ 
+         switch(sbi_object->type) {
+@@ -286,6 +292,12 @@ void amf_nnrf_handle_failed_amf_discovery(
+     ogs_assert(sbi_object->type > OGS_SBI_OBJ_BASE &&
+                 sbi_object->type < OGS_SBI_OBJ_TOP);
+ 
++    if (service_name == OpenAPI_service_name_nsmsf_sms) {
++        /* SMS over NAS is optional: no SMSF never rejects the UE */
++        amf_sms_handle_discovery_failure(sbi_xact);
++        return;
++    }
++
+     ogs_sbi_xact_remove(sbi_xact);
+ 
+     switch(sbi_object->type) {
+diff --git a/src/amf/sbi-path.c b/src/amf/sbi-path.c
+index 68178f38f..19cecae73 100644
+--- a/src/amf/sbi-path.c
++++ b/src/amf/sbi-path.c
+@@ -37,6 +37,10 @@ int amf_sbi_open(void)
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_SCP);
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_SMF);
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_AMF);
++    /* SMSF uses namf-comm (N1 SMS) and namf-mt */
++    if (amf_self()->sms_over_nas)
++        ogs_sbi_nf_instance_add_allowed_nf_type(
++                nf_instance, OpenAPI_nf_type_SMSF);
+ 
+     /* Build NF service information. It will be transmitted to NRF. */
+     if (ogs_sbi_nf_service_is_available(OpenAPI_service_name_namf_comm)) {
+@@ -47,6 +51,20 @@ int amf_sbi_open(void)
+                     service, OGS_SBI_API_V1, OGS_SBI_API_V1_0_0, NULL);
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_SMF);
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_AMF);
++        if (amf_self()->sms_over_nas)
++            ogs_sbi_nf_service_add_allowed_nf_type(
++                    service, OpenAPI_nf_type_SMSF);
++    }
++
++    /* Namf_MT for the SMSF (TS 29.518 5.5) */
++    if (amf_self()->sms_over_nas &&
++            ogs_sbi_nf_service_is_available(OpenAPI_service_name_namf_mt)) {
++        service = ogs_sbi_nf_service_build_default(
++                    nf_instance, OpenAPI_service_name_namf_mt);
++        ogs_assert(service);
++        ogs_sbi_nf_service_add_version(
++                    service, OGS_SBI_API_V1, OGS_SBI_API_V1_0_0, NULL);
++        ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_SMSF);
+     }
+ 
+     /* Initialize NRF NF Instance */

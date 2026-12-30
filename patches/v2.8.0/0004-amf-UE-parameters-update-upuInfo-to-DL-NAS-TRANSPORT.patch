@@ -1,0 +1,713 @@
+From 905ddb517b94b9ddf177fc3864c17470cfbb9847 Mon Sep 17 00:00:00 2001
+From: Adriaan de Haan <adriaan.dehaan@gmail.com>
+Date: Wed, 30 Dec 2026 14:16:24 +0000
+Subject: [PATCH 4/4] amf: UE parameters update (upuInfo to DL NAS TRANSPORT,
+ upu-ack)
+
+Adds the AMF side of the UE parameters update via the UDM control plane
+(TS 23.502 4.20.2 steps 3-6, TS 24.501 5.4.5). Changes are in src/amf only.
+
+- Nudm_SDM_Notification with am-data "/upuInfo" -> the UE parameters
+  update transparent container (TS 24.501 9.11.3.53A) in a DL NAS
+  TRANSPORT, payload container type 0110 (UE parameters update). A UE in
+  CM-IDLE is not paged for it; the AMF answers the UDM with Nudm_SDM_Info
+  upu-ack and ueNotReachable. resourceId is read as the existing handler
+  reads it ({supi}/am-data). Other changes in the same
+  notification go on to the existing handler, which answers it.
+- UL NAS TRANSPORT with payload container type 0110 carrying the UE's
+  acknowledgement (UPU-MAC-IUE) -> PUT .../nudm-sdm/v2/{supi}/am-data/upu-ack
+  (AcknowledgeInfo with the notification's provisioningTime).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/amf/amf-sm.c       |  14 ++
+ src/amf/amf-upu.c      | 486 +++++++++++++++++++++++++++++++++++++++++
+ src/amf/amf-upu.h      |  46 ++++
+ src/amf/context.c      |   3 +
+ src/amf/gmm-handler.c  |   6 +
+ src/amf/meson.build    |   1 +
+ src/amf/namf-handler.c |  11 +
+ 7 files changed, 567 insertions(+)
+ create mode 100644 src/amf/amf-upu.c
+ create mode 100644 src/amf/amf-upu.h
+
+diff --git a/src/amf/amf-sm.c b/src/amf/amf-sm.c
+index 0e961a04e..b18fb259a 100644
+--- a/src/amf/amf-sm.c
++++ b/src/amf/amf-sm.c
+@@ -28,6 +28,7 @@
+ #include "nnssf-handler.h"
+ #include "nas-security.h"
+ #include "amf-sms.h"
++#include "amf-upu.h"
+ 
+ void amf_state_initial(ogs_fsm_t *s, amf_event_t *e)
+ {
+@@ -339,6 +340,14 @@ void amf_state_operational(ogs_fsm_t *s, amf_event_t *e)
+             break;
+         }
+ 
++        /* Nudm_SDM_Info upu-ack (no lib/sbi model) */
++        if (amf_upu_is_response(sbi_response)) {
++            amf_upu_handle_response(sbi_response,
++                    OGS_POINTER_TO_UINT(e->h.sbi.data));
++            ogs_sbi_response_free(sbi_response);
++            break;
++        }
++
+         rv = ogs_sbi_parse_response(&sbi_message, sbi_response);
+         if (rv != OGS_OK) {
+             ogs_error("cannot parse HTTP response");
+@@ -821,6 +830,11 @@ void amf_state_operational(ogs_fsm_t *s, amf_event_t *e)
+                 break;
+             }
+ 
++            if (amf_upu_is_xact(sbi_xact)) {
++                amf_upu_handle_timeout(sbi_xact);
++                break;
++            }
++
+             amf_nnrf_handle_failed_amf_discovery(sbi_xact);
+             break;
+ 
+diff --git a/src/amf/amf-upu.c b/src/amf/amf-upu.c
+new file mode 100644
+index 000000000..802d5de59
+--- /dev/null
++++ b/src/amf/amf-upu.c
+@@ -0,0 +1,486 @@
++/*
++ * UE parameters update via the UDM control plane
++ * (TS 23.502 4.20.2, TS 33.501 6.15.2.1 steps 5 and 8), AMF side.
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ *
++ *  - Nudm_SDM_Notification with the am-data change "/upuInfo" (UpuInfo with
++ *    the individual IEs, TS 29.503): the AMF builds the UE parameters update
++ *    transparent container (TS 24.501 9.11.3.53A) and sends it in a DL NAS
++ *    TRANSPORT, payload container type "UE parameters update transparent
++ *    container" (9.11.3.40 value 0110; contents without the first three
++ *    octets, 9.11.3.39). A UE in CM-IDLE is not paged: Nudm_SDM_Info with
++ *    ueNotReachable instead (TS 23.502 4.20.2 step 3).
++ *  - UL NAS TRANSPORT with that payload type carrying the UE's
++ *    acknowledgement (UPU data type 1, UPU-MAC-IUE): Nudm_SDM_Info,
++ *    PUT .../nudm-sdm/v2/{supi}/am-data/upu-ack (AcknowledgeInfo).
++ *
++ * Open5GS 2.8.0 parses the notification (ChangeItem.newValue is any JSON)
++ * but has no UPU logic and no AcknowledgeInfo model: this file reads and
++ * builds those JSON bodies itself and keeps lib/ unchanged. The UPU list
++ * is encoded exactly as the AUSF MACs it (ausf-upu.c): per UpuData in
++ * upuDataList order, secPacket -> data set type 0001.
++ */
++
++#include <ctype.h>
++
++#include "amf-upu.h"
++#include "nas-path.h"
++#include "nas-security.h"
++#include "sbi-path.h"
++
++#define UPU_ACK_RESOURCE "upu-ack"
++#define UPU_MAX_CONTAINER 2048
++/* xact->state of the upu-ack transaction (it shares the nudm-sdm service) */
++#define UPU_XACT_STATE 0x75707500
++
++/* per SUPI: the provisioningTime of the last update sent to the UE, echoed
++ * in the AcknowledgeInfo (TS 29.503: mandatory) */
++static ogs_hash_t *upu_sent;
++
++static void upu_remember(const char *supi, const char *ptime)
++{
++    char *old = NULL;
++
++    if (!upu_sent) {
++        upu_sent = ogs_hash_make();
++        ogs_assert(upu_sent);
++    }
++    old = ogs_hash_get(upu_sent, supi, strlen(supi));
++    if (old) {
++        ogs_hash_set(upu_sent, supi, strlen(supi), NULL);
++        ogs_free(old);  /* the key and the value are one allocation */
++    }
++    {
++        size_t ls = strlen(supi) + 1, lt = strlen(ptime) + 1;
++        char *mem = ogs_malloc(ls + lt);
++        ogs_assert(mem);
++        memcpy(mem, supi, ls);
++        memcpy(mem + ls, ptime, lt);
++        ogs_hash_set(upu_sent, mem, ls - 1, mem);
++    }
++}
++
++void amf_upu_final(void)
++{
++    ogs_hash_index_t *hi = NULL;
++
++    if (!upu_sent)
++        return;
++    for (hi = ogs_hash_first(upu_sent); hi; hi = ogs_hash_next(hi))
++        ogs_free(ogs_hash_this_val(hi));    /* key and value */
++    ogs_hash_destroy(upu_sent);
++    upu_sent = NULL;
++}
++
++static const char *upu_ptime(const char *supi)
++{
++    char *mem = upu_sent ? ogs_hash_get(upu_sent, supi, strlen(supi)) : NULL;
++
++    return mem ? mem + strlen(mem) + 1 : NULL;
++}
++
++static bool upu_hex(cJSON *v, uint8_t *out, size_t len)
++{
++    if (!cJSON_IsString(v) || strlen(v->valuestring) != 2 * len)
++        return false;
++    for (size_t i = 0; i < 2 * len; i++)
++        if (!isxdigit((unsigned char)v->valuestring[i]))
++            return false;
++    ogs_ascii_to_hex(v->valuestring, 2 * len, out, len);
++    return true;
++}
++
++/*
++ * The container contents (TS 24.501 9.11.3.53A from octet 4): UPU header,
++ * UPU-MAC-IAUSF, CounterUPU, UE parameters update list. Returns the length,
++ * or 0 with *why set.
++ */
++static size_t upu_build_container(cJSON *info, uint8_t *out, size_t size,
++        bool *ack, const char **why)
++{
++    cJSON *list = cJSON_GetObjectItemCaseSensitive(info, "upuDataList");
++    cJSON *ackv = cJSON_GetObjectItemCaseSensitive(info, "upuAckInd");
++    cJSON *reg = cJSON_GetObjectItemCaseSensitive(info, "upuRegInd");
++    cJSON *item = NULL;
++    size_t n = 1 + 16 + 2;
++
++    if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) < 1 ||
++            !cJSON_IsBool(ackv) || !cJSON_IsBool(reg)) {
++        *why = "UpuInfo: upuDataList, upuAckInd, upuRegInd";
++        return 0;
++    }
++    if (!upu_hex(cJSON_GetObjectItemCaseSensitive(info, "upuMacIausf"),
++                out + 1, 16) ||
++            !upu_hex(cJSON_GetObjectItemCaseSensitive(info, "counterUpu"),
++                out + 17, 2)) {
++        *why = "UpuInfo: upuMacIausf (32 hex), counterUpu (4 hex)";
++        return 0;
++    }
++    *ack = cJSON_IsTrue(ackv);
++    /* UPU data type 0 (bit 1), ACK (bit 2), REG (bit 3) */
++    out[0] = (*ack ? 0x02 : 0) | (cJSON_IsTrue(reg) ? 0x04 : 0);
++
++    cJSON_ArrayForEach(item, list) {
++        cJSON *sp = cJSON_GetObjectItemCaseSensitive(item, "secPacket");
++        int plen;
++
++        if (!cJSON_IsObject(item) || !cJSON_IsString(sp) ||
++                cJSON_GetArraySize(item) != 1) {
++            *why = "upuDataList: only secPacket data sets are built";
++            return 0;
++        }
++        plen = ogs_base64_decoded_size(sp->valuestring);
++        if (plen <= 0 || n + 3 + plen > size ||
++                (plen = ogs_base64_decode_to_buffer(
++                    out + n + 3, size - n - 3, sp->valuestring)) <= 0) {
++            *why = "secPacket: base64, at most 2 kB";
++            return 0;
++        }
++        out[n] = 0x01;          /* Routing indicator update data */
++        out[n + 1] = (plen >> 8) & 0xff;
++        out[n + 2] = plen & 0xff;
++        n += 3 + plen;
++    }
++    return n;
++}
++
++static int upu_send_downlink(amf_ue_t *amf_ue, uint8_t *container, size_t len)
++{
++    ran_ue_t *ran_ue = NULL;
++    ogs_nas_5gs_message_t message;
++    ogs_nas_5gs_dl_nas_transport_t *dl_nas_transport =
++        &message.gmm.dl_nas_transport;
++    ogs_pkbuf_t *gmmbuf = NULL;
++
++    ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
++    if (!ran_ue)
++        return OGS_NOTFOUND;
++
++    memset(&message, 0, sizeof(message));
++    message.h.security_header_type =
++        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
++    message.h.extended_protocol_discriminator =
++        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
++    message.gmm.h.extended_protocol_discriminator =
++        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
++    message.gmm.h.message_type = OGS_NAS_5GS_DL_NAS_TRANSPORT;
++
++    dl_nas_transport->payload_container_type.value =
++        OGS_NAS_PAYLOAD_CONTAINER_UE_PARAMETER_UPDATE;
++    dl_nas_transport->payload_container.length = len;
++    dl_nas_transport->payload_container.buffer = container;
++
++    gmmbuf = nas_5gs_security_encode(amf_ue, &message);
++    if (!gmmbuf)
++        return OGS_ERROR;
++    return nas_5gs_send_to_downlink_nas_transport(ran_ue, amf_ue, gmmbuf);
++}
++
++/*********************************************************************
++ * Nudm_SDM_Info: PUT .../{supi}/am-data/upu-ack (TS 29.503)
++ *********************************************************************/
++
++typedef struct upu_ack_s {
++    const char *mac_iue;   /* hex, or NULL for ueNotReachable */
++    const char *ptime;
++} upu_ack_t;
++
++static ogs_sbi_request_t *upu_build_ack(amf_ue_t *amf_ue, void *data)
++{
++    upu_ack_t *ack = data;
++    ogs_sbi_message_t message;
++    ogs_sbi_request_t *request = NULL;
++    cJSON *root = NULL;
++    char *json = NULL;
++
++    ogs_assert(amf_ue);
++    ogs_assert(ack);
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)OGS_SBI_HTTP_METHOD_PUT;
++    message.h.service.name = (char *)OpenAPI_service_name_ToString(OpenAPI_service_name_nudm_sdm);
++    message.h.api.version = (char *)OGS_SBI_API_V2;
++    message.h.resource.component[0] = amf_ue->supi;
++    message.h.resource.component[1] = (char *)OGS_SBI_RESOURCE_NAME_AM_DATA;
++    message.h.resource.component[2] = (char *)UPU_ACK_RESOURCE;
++    request = ogs_sbi_build_request(&message);
++    if (!request)
++        return NULL;
++
++    /* AcknowledgeInfo */
++    root = cJSON_CreateObject();
++    ogs_assert(root);
++    if (ack->mac_iue)
++        cJSON_AddStringToObject(root, "upuMacIue", ack->mac_iue);
++    else
++        cJSON_AddBoolToObject(root, "ueNotReachable", true);
++    cJSON_AddStringToObject(root, "provisioningTime", ack->ptime);
++    json = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++    ogs_assert(json);
++    request->http.content = ogs_strdup(json);
++    ogs_assert(request->http.content);
++    request->http.content_length = strlen(json);
++    cJSON_free(json);
++    ogs_sbi_header_set(request->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    return request;
++}
++
++static void upu_send_ack(amf_ue_t *amf_ue, const char *mac_iue,
++        const char *ptime)
++{
++    ogs_sbi_xact_t *xact = NULL;
++    upu_ack_t ack = { mac_iue, ptime };
++
++    /* ogs_sbi_xact_add() builds the request now: ack is not kept */
++    xact = ogs_sbi_xact_add(amf_ue->id, &amf_ue->sbi,
++            OpenAPI_service_name_nudm_sdm, NULL,
++            (ogs_sbi_build_f)upu_build_ack, amf_ue, &ack);
++    if (!xact) {
++        ogs_error("[%s] UPU: upu-ack xact failed", amf_ue->supi);
++        return;
++    }
++    xact->state = UPU_XACT_STATE;
++    if (ogs_sbi_discover_and_send(xact) != OGS_OK) {
++        ogs_error("[%s] UPU: upu-ack not sent", amf_ue->supi);
++        ogs_sbi_xact_remove(xact);
++        return;
++    }
++    ogs_info("[%s] UPU: Nudm_SDM_Info upu-ack (%s)", amf_ue->supi,
++            mac_iue ? "UPU-MAC-IUE" : "UE not reachable");
++}
++
++bool amf_upu_is_response(ogs_sbi_response_t *response)
++{
++    return response && response->h.uri &&
++        strstr(response->h.uri, "/" OGS_SBI_RESOURCE_NAME_AM_DATA
++                "/" UPU_ACK_RESOURCE) != NULL;
++}
++
++/*
++ * amf_ue_remove() leaves the UE's transactions on its freed SBI object, and
++ * ogs_sbi_xact_remove() unlinks through that object: drop the upu-ack
++ * transactions while the UE exists, a late answer or timeout then finds no
++ * transaction.
++ */
++void amf_upu_ue_remove(amf_ue_t *amf_ue)
++{
++    ogs_sbi_xact_t *xact = NULL, *next_xact = NULL;
++
++    ogs_assert(amf_ue);
++    ogs_list_for_each_safe(&amf_ue->sbi.xact_list, next_xact, xact) {
++        if (amf_upu_is_xact(xact))
++            ogs_sbi_xact_remove(xact);
++    }
++}
++
++void amf_upu_handle_response(ogs_sbi_response_t *response,
++        ogs_pool_id_t xact_id)
++{
++    ogs_sbi_xact_t *xact = NULL;
++
++    if (xact_id < OGS_MIN_POOL_ID || xact_id > OGS_MAX_POOL_ID)
++        return;
++    xact = ogs_sbi_xact_find_by_id(xact_id);
++    if (!xact)
++        return;
++    if (response->status == OGS_SBI_HTTP_STATUS_NO_CONTENT)
++        ogs_info("UPU: upu-ack -> 204");
++    else
++        ogs_warn("UPU: upu-ack -> %d", response->status);
++    ogs_sbi_xact_remove(xact);
++}
++
++bool amf_upu_is_xact(ogs_sbi_xact_t *xact)
++{
++    return xact && xact->service_name == OpenAPI_service_name_nudm_sdm &&
++        xact->state == UPU_XACT_STATE;
++}
++
++void amf_upu_handle_timeout(ogs_sbi_xact_t *xact)
++{
++    ogs_warn("UPU: upu-ack timed out");
++    ogs_sbi_xact_remove(xact);
++}
++
++/*********************************************************************
++ * Nudm_SDM_Notification with upuInfo
++ *********************************************************************/
++
++static bool upu_is_change(OpenAPI_change_item_t *ci)
++{
++    return ci && ci->path && !strcmp(ci->path, "/upuInfo");
++}
++
++/* one am-data "/upuInfo" change for the UE: an HTTP status */
++static int upu_handle_change(amf_ue_t *amf_ue, OpenAPI_change_item_t *change)
++{
++    cJSON *info = NULL, *ptime = NULL;
++    uint8_t container[UPU_MAX_CONTAINER];
++    const char *why = NULL;
++    bool ack = false;
++    size_t len;
++
++    info = change->new_value ? change->new_value->json : NULL;
++    ptime = cJSON_GetObjectItemCaseSensitive(info, "provisioningTime");
++    if (!cJSON_IsObject(info) || !cJSON_IsString(ptime)) {
++        ogs_error("[%s] UPU: newValue is not a UpuInfo", amf_ue->supi);
++        return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++    }
++    len = upu_build_container(info, container, sizeof(container), &ack, &why);
++    if (!len) {
++        ogs_error("[%s] UPU: %s", amf_ue->supi, why);
++        return OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++    }
++
++    if (!CM_CONNECTED(amf_ue) || !SECURITY_CONTEXT_IS_VALID(amf_ue)) {
++        /* TS 23.502 4.20.2 step 3; this AMF does not page for a UPU */
++        ogs_warn("[%s] UPU: UE not reachable (CM-IDLE)", amf_ue->supi);
++        upu_send_ack(amf_ue, NULL, ptime->valuestring);
++        return OGS_SBI_HTTP_STATUS_NO_CONTENT;
++    }
++    if (upu_send_downlink(amf_ue, container, len) != OGS_OK) {
++        ogs_warn("[%s] UPU: DL NAS TRANSPORT not sent", amf_ue->supi);
++        upu_send_ack(amf_ue, NULL, ptime->valuestring);
++        return OGS_SBI_HTTP_STATUS_NO_CONTENT;
++    }
++    if (ack)
++        upu_remember(amf_ue->supi, ptime->valuestring);
++    ogs_info("[%s] UPU: DL NAS transport (UE parameters update, %d octets, "
++            "ack %s)", amf_ue->supi, (int)len,
++            ack ? "requested" : "not requested");
++    return OGS_SBI_HTTP_STATUS_NO_CONTENT;
++}
++
++static bool upu_find_ue(const char *resource_id, amf_ue_t **amf_ue,
++        int *status)
++{
++    char *saveptr = NULL, *ueid = NULL, *res_name = NULL, *copy = NULL;
++    bool ok = false;
++
++    *amf_ue = NULL;
++    /* ogs_sbi_parse_uri() cuts its input: Open5GS's handler may still read
++     * resourceId after this */
++    if (resource_id) {
++        copy = ogs_strdup(resource_id);
++        ogs_assert(copy);
++        /* the resource path only, without a query part */
++        if (strchr(copy, '?'))
++            *strchr(copy, '?') = 0;
++        ueid = ogs_sbi_parse_uri(copy, "/", &saveptr);
++    }
++    if (ueid)
++        res_name = ogs_sbi_parse_uri(NULL, "/", &saveptr);
++    if (!ueid || !res_name ||
++            strcmp(res_name, OGS_SBI_RESOURCE_NAME_AM_DATA) != 0) {
++        ogs_error("[%s] UPU: resourceId is not {supi}/am-data",
++                resource_id ? resource_id : "");
++        *status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
++    } else if (!(*amf_ue = amf_ue_find_by_supi(ueid))) {
++        ogs_error("[%s] UPU: no UE context", ueid);
++        *status = OGS_SBI_HTTP_STATUS_NOT_FOUND;
++    } else
++        ok = true;
++    if (ueid)
++        ogs_free(ueid);
++    if (res_name)
++        ogs_free(res_name);
++    if (copy)
++        ogs_free(copy);
++    return ok;
++}
++
++int amf_upu_handle_sdm_notify(ogs_sbi_message_t *recvmsg, bool *rest)
++{
++    OpenAPI_modification_notification_t *mn = recvmsg->ModificationNotification;
++    OpenAPI_lnode_t *node = NULL, *node_ci = NULL;
++    amf_ue_t *amf_ue = NULL;
++    bool upu = false;
++    int status = OGS_SBI_HTTP_STATUS_NO_CONTENT;
++
++    ogs_assert(rest);
++    *rest = true;
++    if (!mn)
++        return status;  /* Open5GS's handler rejects it */
++
++    /* a notification with only UPU changes is answered here */
++    *rest = false;
++    OpenAPI_list_for_each(mn->notify_items, node) {
++        OpenAPI_notify_item_t *item = node->data;
++        if (!item || !item->changes || !item->changes->count) {
++            *rest = true;
++            continue;
++        }
++        OpenAPI_list_for_each(item->changes, node_ci) {
++            if (upu_is_change(node_ci->data))
++                upu = true;
++            else
++                *rest = true;
++        }
++    }
++    if (!upu) {
++        *rest = true;
++        return status;
++    }
++
++    OpenAPI_list_for_each(mn->notify_items, node) {
++        OpenAPI_notify_item_t *item = node->data;
++        bool has_upu = false;
++
++        if (!item)
++            continue;
++        OpenAPI_list_for_each(item->changes, node_ci) {
++            if (upu_is_change(node_ci->data))
++                has_upu = true;
++        }
++        if (!has_upu)
++            continue;
++
++        /* resourceId as this AMF subscribed it: {supi}/am-data, parsed as
++         * Open5GS's handler does */
++        if (!upu_find_ue(item->resource_id, &amf_ue, &status))
++            return status;
++
++        OpenAPI_list_for_each(item->changes, node_ci) {
++            if (!upu_is_change(node_ci->data))
++                continue;
++            status = upu_handle_change(amf_ue, node_ci->data);
++            if (status != OGS_SBI_HTTP_STATUS_NO_CONTENT)
++                return status;
++        }
++    }
++    return status;
++}
++
++/*********************************************************************
++ * UL NAS TRANSPORT: the UE's acknowledgement
++ *********************************************************************/
++
++int amf_upu_handle_uplink(amf_ue_t *amf_ue,
++        ogs_nas_payload_container_t *payload_container)
++{
++    const uint8_t *c = payload_container->buffer;
++    const char *ptime = NULL;
++    char mac[33];
++
++    /* contents of 9.11.3.53A from octet 4, UPU data type 1: header, MAC */
++    if (payload_container->length < 17 || (c[0] & 0x01) != 0x01) {
++        ogs_warn("[%s] UPU: UL container is not an acknowledgement "
++                "(%d octets)", amf_ue->supi, payload_container->length);
++        return OGS_OK;
++    }
++    ptime = upu_ptime(amf_ue->supi);
++    if (!ptime) {
++        ogs_warn("[%s] UPU: acknowledgement for no update", amf_ue->supi);
++        return OGS_OK;
++    }
++    ogs_hex_to_ascii((uint8_t *)c + 1, 16, mac, sizeof(mac));
++    ogs_info("[%s] UPU: UE acknowledgement (UPU-MAC-IUE)", amf_ue->supi);
++    /* the provisioningTime stays until the next update's notification: an
++     * ack that does not verify (a late one) does not end the UDM's wait */
++    upu_send_ack(amf_ue, mac, ptime);
++    return OGS_OK;
++}
+diff --git a/src/amf/amf-upu.h b/src/amf/amf-upu.h
+new file mode 100644
+index 000000000..97a335ec4
+--- /dev/null
++++ b/src/amf/amf-upu.h
+@@ -0,0 +1,46 @@
++/*
++ * UE parameters update via the UDM control plane
++ * (TS 23.502 4.20.2, TS 33.501 6.15), AMF side
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ */
++
++#ifndef AMF_UPU_H
++#define AMF_UPU_H
++
++#include "context.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * Nudm_SDM_Notification: sends the am-data "/upuInfo" changes to the UE.
++ * Returns the HTTP status for them (204 also when there are none). *rest
++ * is set when the notification has other changes (or no UPU change) that
++ * the caller still has to process; it ignores the "/upuInfo" path.
++ */
++int amf_upu_handle_sdm_notify(ogs_sbi_message_t *recvmsg, bool *rest);
++
++/* amf_context_final(): the provisioning times of updates sent */
++void amf_upu_final(void);
++
++/* UL NAS TRANSPORT, payload container type "UE parameters update" */
++int amf_upu_handle_uplink(amf_ue_t *amf_ue,
++        ogs_nas_payload_container_t *payload_container);
++
++/* the UDM's answer to the upu-ack (Nudm_SDM_Info) */
++bool amf_upu_is_response(ogs_sbi_response_t *response);
++void amf_upu_handle_response(ogs_sbi_response_t *response,
++        ogs_pool_id_t xact_id);
++bool amf_upu_is_xact(ogs_sbi_xact_t *xact);
++void amf_upu_handle_timeout(ogs_sbi_xact_t *xact);
++/* amf_ue_remove(): the UE's upu-ack transactions */
++void amf_upu_ue_remove(amf_ue_t *amf_ue);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* AMF_UPU_H */
+diff --git a/src/amf/context.c b/src/amf/context.c
+index ed6294865..740693b72 100644
+--- a/src/amf/context.c
++++ b/src/amf/context.c
+@@ -19,6 +19,7 @@
+ 
+ #include "ngap-path.h"
+ #include "amf-sms.h"
++#include "amf-upu.h"
+ 
+ static amf_context_t self;
+ 
+@@ -94,6 +95,7 @@ void amf_context_final(void)
+ 
+     amf_gnb_remove_all();
+     amf_ue_remove_all();
++    amf_upu_final();
+ 
+     ogs_assert(self.gnb_addr_hash);
+     ogs_hash_destroy(self.gnb_addr_hash);
+@@ -1717,6 +1719,7 @@ void amf_ue_remove(amf_ue_t *amf_ue)
+     amf_ue_fsm_fini(amf_ue);
+ 
+     amf_sms_ue_remove(amf_ue);
++    amf_upu_ue_remove(amf_ue);
+ 
+     /* Clear Paging Info */
+     AMF_UE_CLEAR_PAGING_INFO(amf_ue);
+diff --git a/src/amf/gmm-handler.c b/src/amf/gmm-handler.c
+index f729cb069..00fbc633e 100644
+--- a/src/amf/gmm-handler.c
++++ b/src/amf/gmm-handler.c
+@@ -25,6 +25,7 @@
+ 
+ #include "gmm-handler.h"
+ #include "amf-sms.h"
++#include "amf-upu.h"
+ 
+ #undef OGS_LOG_DOMAIN
+ #define OGS_LOG_DOMAIN __gmm_log_domain
+@@ -1235,6 +1236,11 @@ int gmm_handle_ul_nas_transport(ran_ue_t *ran_ue, amf_ue_t *amf_ue,
+             payload_container_type->value == OGS_NAS_PAYLOAD_CONTAINER_SMS)
+         return amf_sms_handle_uplink(amf_ue, payload_container);
+ 
++    /* TS 24.501 5.4.5.2.3 f) the UPU ack goes to the UDM */
++    if (payload_container_type->value ==
++            OGS_NAS_PAYLOAD_CONTAINER_UE_PARAMETER_UPDATE)
++        return amf_upu_handle_uplink(amf_ue, payload_container);
++
+     if ((ul_nas_transport->presencemask &
+         OGS_NAS_5GS_UL_NAS_TRANSPORT_PDU_SESSION_ID_PRESENT) == 0) {
+         ogs_error("[%s] No PDU session ID", amf_ue->supi);
+diff --git a/src/amf/meson.build b/src/amf/meson.build
+index 376d16aac..b3c8626b7 100644
+--- a/src/amf/meson.build
++++ b/src/amf/meson.build
+@@ -43,6 +43,7 @@ libamf_sources = files('''
+     namf-build.c
+     namf-handler.c
+     amf-sms.c
++    amf-upu.c
+     namf-oam.c
+     sbi-path.c
+ 
+diff --git a/src/amf/namf-handler.c b/src/amf/namf-handler.c
+index 7fae26fa5..004694406 100644
+--- a/src/amf/namf-handler.c
++++ b/src/amf/namf-handler.c
+@@ -24,6 +24,7 @@
+ #include "ngap-path.h"
+ #include "sbi-path.h"
+ #include "amf-sms.h"
++#include "amf-upu.h"
+ 
+ int amf_namf_comm_handle_n1_n2_message_transfer(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg)
+@@ -975,10 +976,20 @@ int amf_namf_callback_handle_sdm_data_change_notify(
+     char *res_name = NULL;
+ 
+     bool ambr_changed = false;
++    bool rest = true;
+ 
+     ogs_assert(stream);
+     ogs_assert(recvmsg);
+ 
++    /*
++     * UE parameters update (am-data "/upuInfo"): sent to the UE first, then
++     * any other change below (update_rat_res() and update_ambr() ignore the
++     * "/upuInfo" path). A failed UPU part answers the notification.
++     */
++    status = amf_upu_handle_sdm_notify(recvmsg, &rest);
++    if (status != OGS_SBI_HTTP_STATUS_NO_CONTENT || !rest)
++        goto cleanup;
++
+     ModificationNotification = recvmsg->ModificationNotification;
+     if (!ModificationNotification) {
+         status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
