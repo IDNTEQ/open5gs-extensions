@@ -1,4 +1,4 @@
-From 5e8aa726fd7539c24b1ca3297fa001dd5e2e8df3 Mon Sep 17 00:00:00 2001
+From 34ccd19d4a310b078191cc44b4edea42b70de99e Mon Sep 17 00:00:00 2001
 From: Adriaan de Haan <adriaan.dehaan@gmail.com>
 Date: Wed, 30 Dec 2026 16:43:45 +0000
 Subject: [PATCH] udm: SBI-based SMS (TS 23.540)
@@ -25,6 +25,8 @@ UDM (src/udm/udm-sms.c), TS 29.503:
   nfInstanceId through the NRF or the SCP, or at its registered address;
   addresses it returns in CreatedRoutingData go to the SMS-GMSC, an error
   from it is returned to the SMS-GMSC (TS 23.540 5.1.6).
+  When a registration changes before the IP-SM-GW answers, the UDM starts
+  again with the new ones (up to 3 times, then 503).
   404 ABSENT_SUBSCRIBER_SM when nothing is registered, 404 USER_NOT_FOUND
   for an unknown subscriber.
 - Nudm_SDM sms-data and sms-mng-data: SMS subscribed, not barred, for
@@ -75,12 +77,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/udm/nnrf-handler.c               |    5 +-
  src/udm/sbi-path.c                   |   56 +
  src/udm/udm-sm.c                     |   19 +
- src/udm/udm-sms.c                    | 1639 ++++++++++++++++++++++++++
+ src/udm/udm-sms.c                    | 1679 ++++++++++++++++++++++++++
  src/udm/udm-sms.h                    |   37 +
  src/udr/nudr-handler.c               |  104 ++
  src/udr/nudr-handler.h               |    4 +
  src/udr/udr-sm.c                     |    5 +
- 17 files changed, 1887 insertions(+), 6 deletions(-)
+ 17 files changed, 1927 insertions(+), 6 deletions(-)
  create mode 100644 src/udm/udm-sms.c
  create mode 100644 src/udm/udm-sms.h
 
@@ -385,10 +387,10 @@ index bf31578ea..12db434c2 100644
                      sbi_xact->assoc_stream_id <= OGS_MAX_POOL_ID);
 diff --git a/src/udm/udm-sms.c b/src/udm/udm-sms.c
 new file mode 100644
-index 000000000..9b71de879
+index 000000000..d8ee769e3
 --- /dev/null
 +++ b/src/udm/udm-sms.c
-@@ -0,0 +1,1639 @@
+@@ -0,0 +1,1679 @@
 +/*
 + * SBI-based SMS (TS 23.540), UDM side. On with udm.sms_sbi: true.
 + *
@@ -432,6 +434,10 @@ index 000000000..9b71de879
 +#define GUIDANCE_MIN_DELIVERY_TIME 30
 +#define GUIDANCE_RECOMM_DELIVERY_TIME 60
 +
++/* times a send-routing-info-sm starts again because the registrations
++ * changed while the IP-SM-GW was answering */
++#define MAX_SRI_RESTARTS 3
++
 +#define EV_REACHABILITY "UE_REACHABILITY_FOR_SMS"
 +#define EV_MEMORY "UE_MEMORY_AVAILABLE_FOR_SMS"
 +#define CFG_OVER_NAS "REACHABILITY_FOR_SMS_OVER_NAS"
@@ -441,6 +447,7 @@ index 000000000..9b71de879
 +    char *supi;
 +    OpenAPI_smsf_registration_t *smsf;          /* 3GPP access */
 +    OpenAPI_ip_sm_gw_registration_t *ipsmgw;
++    uint64_t version;           /* changes with every registration change */
 +} sms_ue_t;
 +
 +/* a Nudm_EE subscription to the SMS events */
@@ -473,6 +480,8 @@ index 000000000..9b71de879
 +    char *gpsi;
 +    bool ipsmgw_stage;          /* waiting for the IP-SM-GW */
 +    bool guidance_ind;          /* RoutingInfoSmRequest.ipSmGwInd */
++    uint64_t version;           /* of the registrations in the RoutingInfo */
++    int restarts;
 +    OpenAPI_smsf_registration_t *smsf;
 +    OpenAPI_ip_sm_gw_registration_t *ipsmgw;
 +    cJSON *ee;                  /* EeSubscription */
@@ -482,6 +491,7 @@ index 000000000..9b71de879
 +
 +static ogs_sbi_object_t sms_sbi;    /* owner of the UDR, IP-SM-GW xacts */
 +static ogs_hash_t *ue_hash;         /* SUPI -> sms_ue_t */
++static uint64_t last_version;       /* never reused, not for another UE */
 +static OGS_LIST(ee_list);
 +
 +/* imsi-<digits>, or nai-, gci-, gli- with a value */
@@ -520,6 +530,20 @@ index 000000000..9b71de879
 +    ogs_assert(ue->supi);
 +    ogs_hash_set(ue_hash, ue->supi, strlen(ue->supi), ue);
 +    return ue;
++}
++
++/* a registration was created, replaced or removed */
++static void ue_changed(sms_ue_t *ue)
++{
++    ue->version = ++last_version;
++}
++
++/* 0: nothing is registered */
++static uint64_t ue_version(const char *supi)
++{
++    sms_ue_t *ue = ue_find(supi);
++
++    return ue ? ue->version : 0;
 +}
 +
 +static void ue_free(sms_ue_t *ue)
@@ -985,6 +1009,7 @@ index 000000000..9b71de879
 +        OpenAPI_smsf_registration_free(ue->smsf);
 +    ue->smsf = op->smsf;
 +    op->smsf = NULL;
++    ue_changed(ue);
 +    if (ue->smsf->registration_time)
 +        ogs_free(ue->smsf->registration_time);
 +    ue->smsf->registration_time = ogs_sbi_gmtime_string(ogs_time_now());
@@ -1020,6 +1045,7 @@ index 000000000..9b71de879
 +        OpenAPI_ip_sm_gw_registration_free(ue->ipsmgw);
 +    ue->ipsmgw = op->ipsmgw;
 +    op->ipsmgw = NULL;
++    ue_changed(ue);
 +
 +    ogs_info("[%s] SMS: IP-SM-GW %s registered", op->supi,
 +            ue->ipsmgw->nf_instance_id ? ue->ipsmgw->nf_instance_id :
@@ -1192,6 +1218,7 @@ index 000000000..9b71de879
 +                ogs_free(apiroot);
 +            }
 +            op->ipsmgw_stage = true;
++            op->version = ue->version;
 +            if (op_send(op, OpenAPI_service_name_nipsmgw_smservice, opt,
 +                        build_routing_info)) {
 +                ogs_info("[%s] SMS: Nipsmgw_SMService_RoutingInfo %s",
@@ -1432,7 +1459,21 @@ index 000000000..9b71de879
 +    if (response->http.content)
 +        root = cJSON_Parse(response->http.content);
 +    stream = op_stream(op);
-+    if (status == OGS_SBI_HTTP_STATUS_OK ||
++    if (stream && ue_version(op->supi) != op->version) {
++        /* the answer is about registrations that are not there any more */
++        if (op->restarts < MAX_SRI_RESTARTS) {
++            op->restarts++;
++            ogs_info("[%s] SMS: registrations changed during "
++                    "Nipsmgw_SMService_RoutingInfo, starting again",
++                    op->supi);
++            cJSON_Delete(root);
++            sri(op);            /* frees op */
++            return;
++        }
++        ogs_warn("[%s] SMS: registrations keep changing", op->supi);
++        send_error(stream, OGS_SBI_HTTP_STATUS_SERVICE_UNAVAILABLE,
++                "Registrations keep changing", op->ue_id, NULL);
++    } else if (status == OGS_SBI_HTTP_STATUS_OK ||
 +            status == OGS_SBI_HTTP_STATUS_CREATED ||
 +            status == OGS_SBI_HTTP_STATUS_NO_CONTENT) {
 +        ogs_info("[%s] SMS: IP-SM-GW answered RoutingInfo %d", op->supi,
@@ -1623,10 +1664,10 @@ index 000000000..9b71de879
 +                supi, "CONTEXT_NOT_FOUND");
 +        return;
 +    }
-+    if (smsf && set_id && ue->smsf->smsf_set_id &&
-+            strcmp(set_id, ue->smsf->smsf_set_id) != 0) {
++    if (smsf && set_id && (!ue->smsf->smsf_set_id ||
++            strcmp(set_id, ue->smsf->smsf_set_id) != 0)) {
 +        send_error(stream, HTTP_STATUS_UNPROCESSABLE_ENTITY,
-+                "Another SMSF set is registered", set_id,
++                "Not the registered SMSF set", set_id,
 +                "UNPROCESSABLE_REQUEST");
 +        return;
 +    }
@@ -1640,6 +1681,7 @@ index 000000000..9b71de879
 +        OpenAPI_ip_sm_gw_registration_free(ue->ipsmgw);
 +        ue->ipsmgw = NULL;
 +    }
++    ue_changed(ue);
 +    ue_check(ue);
 +    send_json(stream, OGS_SBI_HTTP_STATUS_NO_CONTENT, NULL, NULL);
 +}

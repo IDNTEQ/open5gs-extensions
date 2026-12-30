@@ -25,8 +25,9 @@ M=o5x-udmsms-mongo C=o5x-udmsms-test
 rm -rf "$OUT"; mkdir -p "$OUT"
 (cd "$here/fakenf" && CGO_ENABLED=0 go build -o "$OUT/fakenf" .)
 
-docker rm -f $M $C >/dev/null 2>&1 || true
-trap 'docker rm -f $M $C >/dev/null 2>&1 || true' EXIT
+# -v: the mongo image makes anonymous volumes
+docker rm -fv $M $C >/dev/null 2>&1 || true
+trap 'docker rm -fv $M $C >/dev/null 2>&1 || true' EXIT
 docker run -d --name $M --network none --cpus 1 --memory 1g mongo:8 \
   --bind_ip 127.0.0.1 --wiredTigerCacheSizeGB 0.25 >/dev/null
 for _ in $(seq 60); do

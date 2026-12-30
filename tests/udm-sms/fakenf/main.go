@@ -7,7 +7,8 @@
 //	    answers every request and appends it to FILE as one JSON line
 //	    {"method","path","ct","body"}. PUT answers 201 with a Location
 //	    header, other methods 204, unless PUT /_ctl set another answer:
-//	    {"status":500,"body":"{...}"} (status 0: back to the default).
+//	    {"status":500,"body":"{...}"} (status 0: back to the default);
+//	    "delayMs" holds every answer back for that long.
 //	    With -nrf and -profile it registers the NFProfile at the NRF and
 //	    sends a heartbeat every 5 s.
 //
@@ -81,8 +82,9 @@ func req(args []string) int {
 }
 
 type answer struct {
-	Status int    `json:"status"`
-	Body   string `json:"body"`
+	Status  int    `json:"status"`
+	Body    string `json:"body"`
+	DelayMs int    `json:"delayMs"`
 }
 
 func serve(args []string) {
@@ -125,11 +127,12 @@ func serve(args []string) {
 		if a.Status == 0 {
 			if r.Method == http.MethodPut {
 				w.Header().Set("Location", "http://"+r.Host+r.URL.Path)
-				a = answer{201, "{}"}
+				a.Status, a.Body = 201, "{}"
 			} else {
-				a = answer{204, ""}
+				a.Status = 204
 			}
 		}
+		time.Sleep(time.Duration(a.DelayMs) * time.Millisecond)
 		if a.Body != "" {
 			ct := "application/json"
 			if a.Status >= 400 {
