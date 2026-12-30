@@ -27,6 +27,14 @@ call() {
   BODY=$(sed '1,/^$/d' <<<"$out")
 }
 
+# call in the background, then its result: hold ... ; held
+hold() { "$F" req "$@" > "$O/held.out" 2>&1 & held_pid=$!; }
+held() {
+  wait "$held_pid"
+  ST=$(sed -n '1s/^HTTP //p' "$O/held.out")
+  BODY=$(sed '1,/^$/d' "$O/held.out")
+}
+
 # expect NAME STATUS [PATTERN]...: the last call answered STATUS, body
 # matches every PATTERN (grep -E); a PATTERN starting with ! must not match
 expect() {
@@ -185,6 +193,16 @@ call -H "Content-Type: application/merge-patch+json" PATCH $R/$SUPI2/registratio
 expect "S12 PATCH without registration" 404 CONTEXT_NOT_FOUND
 call DELETE "$R/$SUPI1/registrations/smsf-3gpp-access?smsf-set-id=set-2"
 expect "S13 DELETE by another SMSF set" 422
+call DELETE "$R/$SUPI1/registrations/smsf-3gpp-access?smsf-set-id=set-1"
+expect "S13a DELETE by the registered SMSF set" 204
+# an SMSF outside any set, and a late DELETE from the set that served the UE before
+REG_NOSET='{"smsfInstanceId":"'$SMSF_ID'","plmnId":{"mcc":"999","mnc":"70"},"smsfSbiSupInd":true}'
+call PUT $R/$SUPI1/registrations/smsf-3gpp-access "$REG_NOSET"
+expect "S13b PUT without smsfSetId" 201 '!smsfSetId'
+call DELETE "$R/$SUPI1/registrations/smsf-3gpp-access?smsf-set-id=set-1"
+expect "S13c DELETE by an SMSF set, registered without one" 422 UNPROCESSABLE_REQUEST
+call GET $R/$SUPI1/registrations/smsf-3gpp-access
+expect "S13d the registration is still there" 200 "\"smsfInstanceId\":\"$SMSF_ID\""
 call DELETE $R/$SUPI1/registrations/smsf-3gpp-access
 expect "S14 DELETE" 204
 call DELETE $R/$SUPI1/registrations/smsf-3gpp-access
@@ -272,6 +290,53 @@ call PUT $R/$SUPI2/registrations/ip-sm-gw '{"ipsmgwIpv4":"127.0.0.44","ipSmGwSbi
 call POST $R/$GPSI2/registrations/send-routing-info-sm '{}'
 expect "R19 IP-SM-GW address not reachable" "$ST" '!"supi"'
 [ "${ST:0:1}" = 5 ] && pass "R20 error status $ST" || fail "R20 status $ST"
+call DELETE $R/$SUPI2/registrations/ip-sm-gw
+call DELETE $R/$SUPI2/registrations/smsf-3gpp-access
+
+# registrations that change while the IP-SM-GW holds its answer
+SMSF_B=5a7b0000-0000-4000-8000-0000000000b2
+REG_B='{"smsfInstanceId":"'$SMSF_B'","plmnId":{"mcc":"999","mnc":"70"},"smsfSbiSupInd":true}'
+ctl() { call PUT http://127.0.0.40:7777/_ctl "$1"; }
+ask() { # hold a send-routing-info-sm until its RoutingInfo is at the IP-SM-GW
+  n=$(lines "$O/ipsmgw.req")
+  hold POST $R/$GPSI2/registrations/send-routing-info-sm '{}'
+  wait_lines "$O/ipsmgw.req" $((n + 1)) || fail "$1: no RoutingInfo"
+}
+call PUT $R/$SUPI2/registrations/smsf-3gpp-access "$REG"
+call PUT $R/$SUPI2/registrations/ip-sm-gw "$IPREG"
+ctl '{"status":201,"body":"{\"ipsmgwFqdn\":\"ipsmgw.example.net\"}","delayMs":1000}'
+ask R21
+call PUT $R/$SUPI2/registrations/smsf-3gpp-access "$REG_B"
+held
+expect "R21 SMSF changed during RoutingInfo: the new one" 200 "\"smsfInstanceId\":\"$SMSF_B\"" '"ipsmgwFqdn":"ipsmgw.example.net"'
+[ "$(lines "$O/ipsmgw.req")" = $((n + 2)) ] && tail -1 "$O/ipsmgw.req" | grep -q "smsfId.*$SMSF_B" &&
+  pass "R22 and the IP-SM-GW was told about it" || fail "R22 $(tail -1 "$O/ipsmgw.req")"
+ask R23
+call PUT $R/$SUPI2/registrations/ip-sm-gw '{"ipsmgwIpv4":"127.0.0.43","ipSmGwSbiSupInd":true}'
+held
+expect "R23 IP-SM-GW changed during RoutingInfo: nothing of the old one" 200 '"ipsmgwIpv4":"127.0.0.43"' \
+  '!ipsmgw.example.net' "!$IPSMGW_ID"
+grep "mt-sm-infos/$GPSI2\"" "$O/ipsmgw2.req" | tail -1 | grep -q "smsfId.*$SMSF_B" &&
+  pass "R24 and the new IP-SM-GW got the RoutingInfo" || fail "R24 $(tail -1 "$O/ipsmgw2.req")"
+call PUT $R/$SUPI2/registrations/ip-sm-gw "$IPREG"
+ask R25
+call DELETE $R/$SUPI2/registrations/ip-sm-gw
+call DELETE $R/$SUPI2/registrations/smsf-3gpp-access
+held
+expect "R25 both deregistered during RoutingInfo" 404 ABSENT_SUBSCRIBER_SM
+call PUT $R/$SUPI2/registrations/smsf-3gpp-access "$REG"
+call PUT $R/$SUPI2/registrations/ip-sm-gw "$IPREG"
+ctl '{"status":0,"delayMs":600}'
+ask R26
+while kill -0 "$held_pid" 2>/dev/null; do
+  call PUT $R/$SUPI2/registrations/smsf-3gpp-access "$REG"
+  sleep 0.1
+done
+held
+expect "R26 registrations that keep changing" 503 '!"supi"'
+[ "$(lines "$O/ipsmgw.req")" = $((n + 4)) ] && pass "R27 after 4 RoutingInfo" ||
+  fail "R27 $(($(lines "$O/ipsmgw.req") - n)) RoutingInfo"
+ctl '{"status":0}'
 call DELETE $R/$SUPI2/registrations/ip-sm-gw
 call DELETE $R/$SUPI2/registrations/smsf-3gpp-access
 
