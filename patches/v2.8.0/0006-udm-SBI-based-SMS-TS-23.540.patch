@@ -1,0 +1,2228 @@
+From 5e8aa726fd7539c24b1ca3297fa001dd5e2e8df3 Mon Sep 17 00:00:00 2001
+From: Adriaan de Haan <adriaan.dehaan@gmail.com>
+Date: Wed, 30 Dec 2026 16:43:45 +0000
+Subject: [PATCH] udm: SBI-based SMS (TS 23.540)
+
+Adds what the UDM needs for SBI-based SMS (TS 23.540 Rel-18), behind the
+option udm.sms_sbi, off by default. Off, the UDM behaves as without this
+change. Changes are in src/udm, src/udr, lib/sbi and
+configs/open5gs/udm.yaml.in.
+
+UDM (src/udm/udm-sms.c), TS 29.503:
+- Nudm_UECM SMSF registration for 3GPP access, {ueId}/registrations/
+  smsf-3gpp-access: PUT SmsfRegistration (201 + Location / 200, with
+  registrationTime), GET (SUPI or GPSI), DELETE (smsf-set-id), PATCH
+  SmsfRegistrationModification (422 when not the registered SMSF or set;
+  ueMemoryAvailableInd triggers the alert, it is not stored).
+- Nudm_UECM IP-SM-GW registration, {ueId}/registrations/ip-sm-gw: PUT,
+  GET, DELETE.
+- Nudm_UECM SendRoutingInfoForSM, POST .../send-routing-info-sm with a
+  GPSI or a SUPI: RoutingInfoSmResponse with supi, smsf3Gpp and ipSmGw
+  (IpSmGwRegistration, IpSmGwGuidance when ipSmGwInd is true). With an
+  SMSF and an SBI-capable IP-SM-GW registered, the UDM first sends
+  Nipsmgw_SMService_RoutingInfo (TS 29.577 5.2.2.2, PUT
+  .../mt-sm-infos/{gpsi} CreateRoutingData) to the IP-SM-GW, found by its
+  nfInstanceId through the NRF or the SCP, or at its registered address;
+  addresses it returns in CreatedRoutingData go to the SMS-GMSC, an error
+  from it is returned to the SMS-GMSC (TS 23.540 5.1.6).
+  404 ABSENT_SUBSCRIBER_SM when nothing is registered, 404 USER_NOT_FOUND
+  for an unknown subscriber.
+- Nudm_SDM sms-data and sms-mng-data: SMS subscribed, not barred, for
+  every subscriber the UDR knows (Open5GS subscribers have no SMS data).
+- Nudm_EE for UE_REACHABILITY_FOR_SMS and UE_MEMORY_AVAILABLE_FOR_SMS:
+  POST {ueIdentity}/ee-subscriptions (GPSI or SUPI), DELETE. Notified
+  (array of MonitoringReport) on an SMSF registration (reachability over
+  NAS), on an IP-SM-GW registration (over IP, and over NAS when an SMSF
+  is registered) and on the SMSF's memory available indication. A
+  reported monitoring configuration is removed, the subscription with
+  its last one (TS 23.540 5.1.8).
+  Other event types: failedMonitoringConfigs, or 501
+  UNSUPPORTED_MONITORING_EVENT_TYPE when there is no SMS event.
+- Nudm_RSDS sm-delivery-status: 204, logged.
+- nudm-ee and nudm-rsds in the NF profile; SMSF, SMS-GMSC, SMS-IWMSC,
+  IP-SM-GW and HSS in the allowed NF types.
+
+The SMS registrations are not tied to the UE context of the
+authentication and AMF procedures. They are kept in memory and lost when
+the UDM restarts.
+
+UDR: GET .../subscription-data/{ueId}/identity-data (TS 29.505 5.2.23)
+for an imsi- or msisdn- ueId; the UDM uses it to resolve a GPSI and to
+check that the subscriber exists.
+
+lib/sbi: the service name nipsmgw-smservice (TS 29.577, not yet in
+TS 29.510's ServiceName list) and its NF type IP_SM_GW. Without it the
+NRF drops the service of an IP-SM-GW's profile, discovery with
+service-names=nipsmgw-smservice fails to parse, and the SCP rejects
+delegated discovery for it.
+
+v2.8.0: the HTTP/2 server's status table gets 422 (on main already), for
+the SMSF registration's 422 Unprocessable Entity; without it the UDM
+aborts on that answer. identity-data finds an imsi- ueId with the
+IMSI-or-MSISDN query, as v2.8.0's lib/dbi has no query by IMSI alone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/open5gs/udm.yaml.in          |    1 +
+ lib/sbi/nghttp2-server.c             |    2 +-
+ lib/sbi/openapi/model/service_name.c |    4 +-
+ lib/sbi/openapi/model/service_name.h |    2 +-
+ lib/sbi/types.c                      |    2 +
+ lib/sbi/types.h                      |    2 +-
+ src/udm/context.c                    |    9 +
+ src/udm/context.h                    |    1 +
+ src/udm/meson.build                  |    1 +
+ src/udm/nnrf-handler.c               |    5 +-
+ src/udm/sbi-path.c                   |   56 +
+ src/udm/udm-sm.c                     |   19 +
+ src/udm/udm-sms.c                    | 1639 ++++++++++++++++++++++++++
+ src/udm/udm-sms.h                    |   37 +
+ src/udr/nudr-handler.c               |  104 ++
+ src/udr/nudr-handler.h               |    4 +
+ src/udr/udr-sm.c                     |    5 +
+ 17 files changed, 1887 insertions(+), 6 deletions(-)
+ create mode 100644 src/udm/udm-sms.c
+ create mode 100644 src/udm/udm-sms.h
+
+diff --git a/configs/open5gs/udm.yaml.in b/configs/open5gs/udm.yaml.in
+index 395d041f6..3a0272d10 100644
+--- a/configs/open5gs/udm.yaml.in
++++ b/configs/open5gs/udm.yaml.in
+@@ -9,6 +9,7 @@ global:
+ #    peer: 64
+ 
+ udm:
++#  sms_sbi: true   # SBI-based SMS (TS 23.540): SMSF and IP-SM-GW registrations, send-routing-info-sm, SMS data, EE and RSDS (default: false)
+   hnet:
+     - id: 1
+       scheme: 1
+diff --git a/lib/sbi/nghttp2-server.c b/lib/sbi/nghttp2-server.c
+index 768c59836..f5da7b6bb 100644
+--- a/lib/sbi/nghttp2-server.c
++++ b/lib/sbi/nghttp2-server.c
+@@ -535,7 +535,7 @@ static char status_string[600][4] = {
+  "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+  "400", "401", "402", "403", "404", "405", "406", "407", "408", "409",
+  "410", "411", "412", "413", "414", "415", "416", "417", "", "",
+- "", "421", "", "", "", "", "426", "", "428", "429", "", "431", "", "", "", "", "", "", "", "",
++ "", "421", "422", "", "", "", "426", "", "428", "429", "", "431", "", "", "", "", "", "", "", "",
+  "", "", "", "", "", "", "", "", "", "", "", "451", "", "", "", "", "", "", "", "",
+  "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+  "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+diff --git a/lib/sbi/openapi/model/service_name.c b/lib/sbi/openapi/model/service_name.c
+index 5c2ee392c..aca199747 100644
+--- a/lib/sbi/openapi/model/service_name.c
++++ b/lib/sbi/openapi/model/service_name.c
+@@ -6,7 +6,7 @@
+ 
+ char* OpenAPI_service_name_ToString(OpenAPI_service_name_e service_name)
+ {
+-    const char *service_nameArray[] =  { "NULL", "nnrf-nfm", "nnrf-disc", "nnrf-oauth2", "nudm-sdm", "nudm-uecm", "nudm-ueau", "nudm-ee", "nudm-pp", "nudm-niddau", "nudm-mt", "nudm-ssau", "nudm-rsds", "nudm-ueid", "namf-comm", "namf-evts", "namf-mt", "namf-loc", "namf-mbs-comm", "namf-mbs-bc", "namf-aiot", "nsmf-pdusession", "nsmf-event-exposure", "nsmf-nidd", "nausf-auth", "nausf-sorprotection", "nausf-upuprotection", "nnef-pfdmanagement", "nnef-smcontext", "nnef-smservice", "nnef-eventexposure", "nnef-eas-deployment", "nnef-dnai-mapping", "nnef-traffic-influence-data", "nnef-ecs-addr-cfg-info", "nnef-ueid", "nnef-vfl-inference", "nnef-inference", "nnef-vfl-training", "nnef-training", "3gpp-cp-parameter-provisioning", "3gpp-device-triggering", "3gpp-bdt", "3gpp-traffic-influence", "3gpp-chargeable-party", "3gpp-as-session-with-qos", "3gpp-msisdn-less-mo-sms", "3gpp-service-parameter", "3gpp-monitoring-event", "3gpp-nidd-configuration-trigger", "3gpp-nidd", "3gpp-analyticsexposure", "3gpp-racs-parameter-provisioning", "3gpp-ecr-control", "3gpp-applying-bdt-policy", "3gpp-mo-lcs-notify", "3gpp-time-sync", "3gpp-am-influence", "3gpp-am-policyauthorization", "3gpp-akma", "3gpp-eas-deployment", "3gpp-iptvconfiguration", "3gpp-mbs-tmgi", "3gpp-mbs-session", "3gpp-authentication", "3gpp-asti", "3gpp-pdtq-policy-negotiation", "3gpp-musa", "3gpp-5glan-pp", "3gpp-lpi-pp", "3gpp-acs-pp", "3gpp-ecs-address-provision", "3gpp-data-reporting", "3gpp-data-reporting-provisioning", "3gpp-ueid", "3gpp-mb-us", "3gpp-mb-ud-ingest", "3gpp-event-exposure", "3gpp-mbs-group-msg", "3gpp-dnai-mapping", "3gpp-grp-pp", "3gpp-slice-pp", "3gpp-ue-address", "3gpp-ecs-address", "3gpp-rslppi-pp", "3gpp-group-message-delivery-mb2", "3gpp-group-message-delivery-xmb", "3gpp-network-status-reporting", "3gpp-pfd-management", "3gpp-network-parameter-configuration", "3gpp-addr-pp", "3gpp-uav-fa", "3gpp-caginfo-pp", "3gpp-retrieve-uav-flight", "3gpp-ims-sm", "3gpp-ims-ee", "3gpp-ims-pp", "3gpp-vfl-training", "3gpp-vfl-inference", "3gpp-vfl-nf-discovery", "3gpp-aiot", "npcf-am-policy-control", "npcf-smpolicycontrol", "npcf-policyauthorization", "npcf-bdtpolicycontrol", "npcf-eventexposure", "npcf-ue-policy-control", "npcf-am-policyauthorization", "npcf-pdtq-policy-control", "npcf-mbspolicycontrol", "npcf-mbspolicyauth", "nsmsf-sms", "nnssf-nsselection", "nnssf-nssaiavailability", "nudr-dr", "nudr-group-id-map", "nlmf-loc", "nlmf-broadcast", "nlmf-dataexposure", "n5g-eir-eic", "nbsf-management", "nchf-spendinglimitcontrol", "nchf-convergedcharging", "nchf-offlineonlycharging", "nnwdaf-eventssubscription", "nnwdaf-analyticsinfo", "nnwdaf-datamanagement", "nnwdaf-mlmodelprovision", "nnwdaf-mlmodeltraining", "nnwdaf-mlmodelmonitor", "nnwdaf-roamingdata", "nnwdaf-roaminganalytics", "nnwdaf-vfltraining", "nnwdaf-vflinference", "ngmlc-loc", "nucmf-provisioning", "nucmf-uecapabilitymanagement", "nhss-sdm", "nhss-uecm", "nhss-ueau", "nhss-ee", "nhss-pp", "nhss-ims-sdm", "nhss-ims-uecm", "nhss-ims-ueau", "nhss-gba-sdm", "nhss-gba-ueau", "nsepp-telescopic", "nsoraf-sor", "nspaf-secured-packet", "nudsf-dr", "nudsf-timer", "nnssaaf-nssaa", "nnssaaf-aiw", "naanf-akma", "n5gddnmf-discovery", "nmfaf-3dadatamanagement", "nmfaf-3cadatamanagement", "nmfaf-contextmanagement", "neasdf-dnscontext", "neasdf-baselinednspattern", "ndccf-datamanagement", "ndccf-contextmanagement", "nnsacf-nsac", "nnsacf-slice-ee", "nmbsmf-tmgi", "nmbsmf-mbssession", "nadrf-datamanagement", "nadrf-mlmodelmanagement", "nbsp-gba", "ntsctsf-time-sync", "ntsctsf-qos-tscai", "ntsctsf-asti", "npkmf-keyreq", "npkmf-userid", "npkmf-discovery", "nmnpf-npstatus", "niwmsc-smservice", "nmbsf-mbs-us", "nmbsf-mbs-ud-ingest", "nmbstf-distsession", "npanf-prosekey", "npanf-userid", "nupf-ee", "nupf-gueip", "naf-prose", "naf-eventexposure", "naf-vfltraining", "naf-vflinference", "naf-training", "naf-inference", "nmf-mrm", "nimsas-sec", "nimsas-mc", "nimsas-ism", "nimsas-ee", "nscp-ee", "neif-eventexposure", "naiotf-aiot", "nadm-dmquery", "nadm-dmupdate" };
++    const char *service_nameArray[] =  { "NULL", "nnrf-nfm", "nnrf-disc", "nnrf-oauth2", "nudm-sdm", "nudm-uecm", "nudm-ueau", "nudm-ee", "nudm-pp", "nudm-niddau", "nudm-mt", "nudm-ssau", "nudm-rsds", "nudm-ueid", "namf-comm", "namf-evts", "namf-mt", "namf-loc", "namf-mbs-comm", "namf-mbs-bc", "namf-aiot", "nsmf-pdusession", "nsmf-event-exposure", "nsmf-nidd", "nausf-auth", "nausf-sorprotection", "nausf-upuprotection", "nnef-pfdmanagement", "nnef-smcontext", "nnef-smservice", "nnef-eventexposure", "nnef-eas-deployment", "nnef-dnai-mapping", "nnef-traffic-influence-data", "nnef-ecs-addr-cfg-info", "nnef-ueid", "nnef-vfl-inference", "nnef-inference", "nnef-vfl-training", "nnef-training", "3gpp-cp-parameter-provisioning", "3gpp-device-triggering", "3gpp-bdt", "3gpp-traffic-influence", "3gpp-chargeable-party", "3gpp-as-session-with-qos", "3gpp-msisdn-less-mo-sms", "3gpp-service-parameter", "3gpp-monitoring-event", "3gpp-nidd-configuration-trigger", "3gpp-nidd", "3gpp-analyticsexposure", "3gpp-racs-parameter-provisioning", "3gpp-ecr-control", "3gpp-applying-bdt-policy", "3gpp-mo-lcs-notify", "3gpp-time-sync", "3gpp-am-influence", "3gpp-am-policyauthorization", "3gpp-akma", "3gpp-eas-deployment", "3gpp-iptvconfiguration", "3gpp-mbs-tmgi", "3gpp-mbs-session", "3gpp-authentication", "3gpp-asti", "3gpp-pdtq-policy-negotiation", "3gpp-musa", "3gpp-5glan-pp", "3gpp-lpi-pp", "3gpp-acs-pp", "3gpp-ecs-address-provision", "3gpp-data-reporting", "3gpp-data-reporting-provisioning", "3gpp-ueid", "3gpp-mb-us", "3gpp-mb-ud-ingest", "3gpp-event-exposure", "3gpp-mbs-group-msg", "3gpp-dnai-mapping", "3gpp-grp-pp", "3gpp-slice-pp", "3gpp-ue-address", "3gpp-ecs-address", "3gpp-rslppi-pp", "3gpp-group-message-delivery-mb2", "3gpp-group-message-delivery-xmb", "3gpp-network-status-reporting", "3gpp-pfd-management", "3gpp-network-parameter-configuration", "3gpp-addr-pp", "3gpp-uav-fa", "3gpp-caginfo-pp", "3gpp-retrieve-uav-flight", "3gpp-ims-sm", "3gpp-ims-ee", "3gpp-ims-pp", "3gpp-vfl-training", "3gpp-vfl-inference", "3gpp-vfl-nf-discovery", "3gpp-aiot", "npcf-am-policy-control", "npcf-smpolicycontrol", "npcf-policyauthorization", "npcf-bdtpolicycontrol", "npcf-eventexposure", "npcf-ue-policy-control", "npcf-am-policyauthorization", "npcf-pdtq-policy-control", "npcf-mbspolicycontrol", "npcf-mbspolicyauth", "nsmsf-sms", "nnssf-nsselection", "nnssf-nssaiavailability", "nudr-dr", "nudr-group-id-map", "nlmf-loc", "nlmf-broadcast", "nlmf-dataexposure", "n5g-eir-eic", "nbsf-management", "nchf-spendinglimitcontrol", "nchf-convergedcharging", "nchf-offlineonlycharging", "nnwdaf-eventssubscription", "nnwdaf-analyticsinfo", "nnwdaf-datamanagement", "nnwdaf-mlmodelprovision", "nnwdaf-mlmodeltraining", "nnwdaf-mlmodelmonitor", "nnwdaf-roamingdata", "nnwdaf-roaminganalytics", "nnwdaf-vfltraining", "nnwdaf-vflinference", "ngmlc-loc", "nucmf-provisioning", "nucmf-uecapabilitymanagement", "nhss-sdm", "nhss-uecm", "nhss-ueau", "nhss-ee", "nhss-pp", "nhss-ims-sdm", "nhss-ims-uecm", "nhss-ims-ueau", "nhss-gba-sdm", "nhss-gba-ueau", "nsepp-telescopic", "nsoraf-sor", "nspaf-secured-packet", "nudsf-dr", "nudsf-timer", "nnssaaf-nssaa", "nnssaaf-aiw", "naanf-akma", "n5gddnmf-discovery", "nmfaf-3dadatamanagement", "nmfaf-3cadatamanagement", "nmfaf-contextmanagement", "neasdf-dnscontext", "neasdf-baselinednspattern", "ndccf-datamanagement", "ndccf-contextmanagement", "nnsacf-nsac", "nnsacf-slice-ee", "nmbsmf-tmgi", "nmbsmf-mbssession", "nadrf-datamanagement", "nadrf-mlmodelmanagement", "nbsp-gba", "ntsctsf-time-sync", "ntsctsf-qos-tscai", "ntsctsf-asti", "npkmf-keyreq", "npkmf-userid", "npkmf-discovery", "nmnpf-npstatus", "niwmsc-smservice", "nmbsf-mbs-us", "nmbsf-mbs-ud-ingest", "nmbstf-distsession", "npanf-prosekey", "npanf-userid", "nupf-ee", "nupf-gueip", "naf-prose", "naf-eventexposure", "naf-vfltraining", "naf-vflinference", "naf-training", "naf-inference", "nmf-mrm", "nimsas-sec", "nimsas-mc", "nimsas-ism", "nimsas-ee", "nscp-ee", "neif-eventexposure", "naiotf-aiot", "nadm-dmquery", "nadm-dmupdate", "nipsmgw-smservice" };
+     size_t sizeofArray = sizeof(service_nameArray) / sizeof(service_nameArray[0]);
+     if (service_name < sizeofArray)
+         return (char *)service_nameArray[service_name];
+@@ -17,7 +17,7 @@ char* OpenAPI_service_name_ToString(OpenAPI_service_name_e service_name)
+ OpenAPI_service_name_e OpenAPI_service_name_FromString(char* service_name)
+ {
+     int stringToReturn = 0;
+-    const char *service_nameArray[] =  { "NULL", "nnrf-nfm", "nnrf-disc", "nnrf-oauth2", "nudm-sdm", "nudm-uecm", "nudm-ueau", "nudm-ee", "nudm-pp", "nudm-niddau", "nudm-mt", "nudm-ssau", "nudm-rsds", "nudm-ueid", "namf-comm", "namf-evts", "namf-mt", "namf-loc", "namf-mbs-comm", "namf-mbs-bc", "namf-aiot", "nsmf-pdusession", "nsmf-event-exposure", "nsmf-nidd", "nausf-auth", "nausf-sorprotection", "nausf-upuprotection", "nnef-pfdmanagement", "nnef-smcontext", "nnef-smservice", "nnef-eventexposure", "nnef-eas-deployment", "nnef-dnai-mapping", "nnef-traffic-influence-data", "nnef-ecs-addr-cfg-info", "nnef-ueid", "nnef-vfl-inference", "nnef-inference", "nnef-vfl-training", "nnef-training", "3gpp-cp-parameter-provisioning", "3gpp-device-triggering", "3gpp-bdt", "3gpp-traffic-influence", "3gpp-chargeable-party", "3gpp-as-session-with-qos", "3gpp-msisdn-less-mo-sms", "3gpp-service-parameter", "3gpp-monitoring-event", "3gpp-nidd-configuration-trigger", "3gpp-nidd", "3gpp-analyticsexposure", "3gpp-racs-parameter-provisioning", "3gpp-ecr-control", "3gpp-applying-bdt-policy", "3gpp-mo-lcs-notify", "3gpp-time-sync", "3gpp-am-influence", "3gpp-am-policyauthorization", "3gpp-akma", "3gpp-eas-deployment", "3gpp-iptvconfiguration", "3gpp-mbs-tmgi", "3gpp-mbs-session", "3gpp-authentication", "3gpp-asti", "3gpp-pdtq-policy-negotiation", "3gpp-musa", "3gpp-5glan-pp", "3gpp-lpi-pp", "3gpp-acs-pp", "3gpp-ecs-address-provision", "3gpp-data-reporting", "3gpp-data-reporting-provisioning", "3gpp-ueid", "3gpp-mb-us", "3gpp-mb-ud-ingest", "3gpp-event-exposure", "3gpp-mbs-group-msg", "3gpp-dnai-mapping", "3gpp-grp-pp", "3gpp-slice-pp", "3gpp-ue-address", "3gpp-ecs-address", "3gpp-rslppi-pp", "3gpp-group-message-delivery-mb2", "3gpp-group-message-delivery-xmb", "3gpp-network-status-reporting", "3gpp-pfd-management", "3gpp-network-parameter-configuration", "3gpp-addr-pp", "3gpp-uav-fa", "3gpp-caginfo-pp", "3gpp-retrieve-uav-flight", "3gpp-ims-sm", "3gpp-ims-ee", "3gpp-ims-pp", "3gpp-vfl-training", "3gpp-vfl-inference", "3gpp-vfl-nf-discovery", "3gpp-aiot", "npcf-am-policy-control", "npcf-smpolicycontrol", "npcf-policyauthorization", "npcf-bdtpolicycontrol", "npcf-eventexposure", "npcf-ue-policy-control", "npcf-am-policyauthorization", "npcf-pdtq-policy-control", "npcf-mbspolicycontrol", "npcf-mbspolicyauth", "nsmsf-sms", "nnssf-nsselection", "nnssf-nssaiavailability", "nudr-dr", "nudr-group-id-map", "nlmf-loc", "nlmf-broadcast", "nlmf-dataexposure", "n5g-eir-eic", "nbsf-management", "nchf-spendinglimitcontrol", "nchf-convergedcharging", "nchf-offlineonlycharging", "nnwdaf-eventssubscription", "nnwdaf-analyticsinfo", "nnwdaf-datamanagement", "nnwdaf-mlmodelprovision", "nnwdaf-mlmodeltraining", "nnwdaf-mlmodelmonitor", "nnwdaf-roamingdata", "nnwdaf-roaminganalytics", "nnwdaf-vfltraining", "nnwdaf-vflinference", "ngmlc-loc", "nucmf-provisioning", "nucmf-uecapabilitymanagement", "nhss-sdm", "nhss-uecm", "nhss-ueau", "nhss-ee", "nhss-pp", "nhss-ims-sdm", "nhss-ims-uecm", "nhss-ims-ueau", "nhss-gba-sdm", "nhss-gba-ueau", "nsepp-telescopic", "nsoraf-sor", "nspaf-secured-packet", "nudsf-dr", "nudsf-timer", "nnssaaf-nssaa", "nnssaaf-aiw", "naanf-akma", "n5gddnmf-discovery", "nmfaf-3dadatamanagement", "nmfaf-3cadatamanagement", "nmfaf-contextmanagement", "neasdf-dnscontext", "neasdf-baselinednspattern", "ndccf-datamanagement", "ndccf-contextmanagement", "nnsacf-nsac", "nnsacf-slice-ee", "nmbsmf-tmgi", "nmbsmf-mbssession", "nadrf-datamanagement", "nadrf-mlmodelmanagement", "nbsp-gba", "ntsctsf-time-sync", "ntsctsf-qos-tscai", "ntsctsf-asti", "npkmf-keyreq", "npkmf-userid", "npkmf-discovery", "nmnpf-npstatus", "niwmsc-smservice", "nmbsf-mbs-us", "nmbsf-mbs-ud-ingest", "nmbstf-distsession", "npanf-prosekey", "npanf-userid", "nupf-ee", "nupf-gueip", "naf-prose", "naf-eventexposure", "naf-vfltraining", "naf-vflinference", "naf-training", "naf-inference", "nmf-mrm", "nimsas-sec", "nimsas-mc", "nimsas-ism", "nimsas-ee", "nscp-ee", "neif-eventexposure", "naiotf-aiot", "nadm-dmquery", "nadm-dmupdate" };
++    const char *service_nameArray[] =  { "NULL", "nnrf-nfm", "nnrf-disc", "nnrf-oauth2", "nudm-sdm", "nudm-uecm", "nudm-ueau", "nudm-ee", "nudm-pp", "nudm-niddau", "nudm-mt", "nudm-ssau", "nudm-rsds", "nudm-ueid", "namf-comm", "namf-evts", "namf-mt", "namf-loc", "namf-mbs-comm", "namf-mbs-bc", "namf-aiot", "nsmf-pdusession", "nsmf-event-exposure", "nsmf-nidd", "nausf-auth", "nausf-sorprotection", "nausf-upuprotection", "nnef-pfdmanagement", "nnef-smcontext", "nnef-smservice", "nnef-eventexposure", "nnef-eas-deployment", "nnef-dnai-mapping", "nnef-traffic-influence-data", "nnef-ecs-addr-cfg-info", "nnef-ueid", "nnef-vfl-inference", "nnef-inference", "nnef-vfl-training", "nnef-training", "3gpp-cp-parameter-provisioning", "3gpp-device-triggering", "3gpp-bdt", "3gpp-traffic-influence", "3gpp-chargeable-party", "3gpp-as-session-with-qos", "3gpp-msisdn-less-mo-sms", "3gpp-service-parameter", "3gpp-monitoring-event", "3gpp-nidd-configuration-trigger", "3gpp-nidd", "3gpp-analyticsexposure", "3gpp-racs-parameter-provisioning", "3gpp-ecr-control", "3gpp-applying-bdt-policy", "3gpp-mo-lcs-notify", "3gpp-time-sync", "3gpp-am-influence", "3gpp-am-policyauthorization", "3gpp-akma", "3gpp-eas-deployment", "3gpp-iptvconfiguration", "3gpp-mbs-tmgi", "3gpp-mbs-session", "3gpp-authentication", "3gpp-asti", "3gpp-pdtq-policy-negotiation", "3gpp-musa", "3gpp-5glan-pp", "3gpp-lpi-pp", "3gpp-acs-pp", "3gpp-ecs-address-provision", "3gpp-data-reporting", "3gpp-data-reporting-provisioning", "3gpp-ueid", "3gpp-mb-us", "3gpp-mb-ud-ingest", "3gpp-event-exposure", "3gpp-mbs-group-msg", "3gpp-dnai-mapping", "3gpp-grp-pp", "3gpp-slice-pp", "3gpp-ue-address", "3gpp-ecs-address", "3gpp-rslppi-pp", "3gpp-group-message-delivery-mb2", "3gpp-group-message-delivery-xmb", "3gpp-network-status-reporting", "3gpp-pfd-management", "3gpp-network-parameter-configuration", "3gpp-addr-pp", "3gpp-uav-fa", "3gpp-caginfo-pp", "3gpp-retrieve-uav-flight", "3gpp-ims-sm", "3gpp-ims-ee", "3gpp-ims-pp", "3gpp-vfl-training", "3gpp-vfl-inference", "3gpp-vfl-nf-discovery", "3gpp-aiot", "npcf-am-policy-control", "npcf-smpolicycontrol", "npcf-policyauthorization", "npcf-bdtpolicycontrol", "npcf-eventexposure", "npcf-ue-policy-control", "npcf-am-policyauthorization", "npcf-pdtq-policy-control", "npcf-mbspolicycontrol", "npcf-mbspolicyauth", "nsmsf-sms", "nnssf-nsselection", "nnssf-nssaiavailability", "nudr-dr", "nudr-group-id-map", "nlmf-loc", "nlmf-broadcast", "nlmf-dataexposure", "n5g-eir-eic", "nbsf-management", "nchf-spendinglimitcontrol", "nchf-convergedcharging", "nchf-offlineonlycharging", "nnwdaf-eventssubscription", "nnwdaf-analyticsinfo", "nnwdaf-datamanagement", "nnwdaf-mlmodelprovision", "nnwdaf-mlmodeltraining", "nnwdaf-mlmodelmonitor", "nnwdaf-roamingdata", "nnwdaf-roaminganalytics", "nnwdaf-vfltraining", "nnwdaf-vflinference", "ngmlc-loc", "nucmf-provisioning", "nucmf-uecapabilitymanagement", "nhss-sdm", "nhss-uecm", "nhss-ueau", "nhss-ee", "nhss-pp", "nhss-ims-sdm", "nhss-ims-uecm", "nhss-ims-ueau", "nhss-gba-sdm", "nhss-gba-ueau", "nsepp-telescopic", "nsoraf-sor", "nspaf-secured-packet", "nudsf-dr", "nudsf-timer", "nnssaaf-nssaa", "nnssaaf-aiw", "naanf-akma", "n5gddnmf-discovery", "nmfaf-3dadatamanagement", "nmfaf-3cadatamanagement", "nmfaf-contextmanagement", "neasdf-dnscontext", "neasdf-baselinednspattern", "ndccf-datamanagement", "ndccf-contextmanagement", "nnsacf-nsac", "nnsacf-slice-ee", "nmbsmf-tmgi", "nmbsmf-mbssession", "nadrf-datamanagement", "nadrf-mlmodelmanagement", "nbsp-gba", "ntsctsf-time-sync", "ntsctsf-qos-tscai", "ntsctsf-asti", "npkmf-keyreq", "npkmf-userid", "npkmf-discovery", "nmnpf-npstatus", "niwmsc-smservice", "nmbsf-mbs-us", "nmbsf-mbs-ud-ingest", "nmbstf-distsession", "npanf-prosekey", "npanf-userid", "nupf-ee", "nupf-gueip", "naf-prose", "naf-eventexposure", "naf-vfltraining", "naf-vflinference", "naf-training", "naf-inference", "nmf-mrm", "nimsas-sec", "nimsas-mc", "nimsas-ism", "nimsas-ee", "nscp-ee", "neif-eventexposure", "naiotf-aiot", "nadm-dmquery", "nadm-dmupdate", "nipsmgw-smservice" };
+     size_t sizeofArray = sizeof(service_nameArray) / sizeof(service_nameArray[0]);
+     while (stringToReturn < sizeofArray) {
+         if (strcmp(service_name, service_nameArray[stringToReturn]) == 0) {
+diff --git a/lib/sbi/openapi/model/service_name.h b/lib/sbi/openapi/model/service_name.h
+index d7935b403..4dc44850d 100644
+--- a/lib/sbi/openapi/model/service_name.h
++++ b/lib/sbi/openapi/model/service_name.h
+@@ -17,7 +17,7 @@
+ extern "C" {
+ #endif
+ 
+-typedef enum { OpenAPI_service_name_NULL = 0, OpenAPI_service_name_nnrf_nfm, OpenAPI_service_name_nnrf_disc, OpenAPI_service_name_nnrf_oauth2, OpenAPI_service_name_nudm_sdm, OpenAPI_service_name_nudm_uecm, OpenAPI_service_name_nudm_ueau, OpenAPI_service_name_nudm_ee, OpenAPI_service_name_nudm_pp, OpenAPI_service_name_nudm_niddau, OpenAPI_service_name_nudm_mt, OpenAPI_service_name_nudm_ssau, OpenAPI_service_name_nudm_rsds, OpenAPI_service_name_nudm_ueid, OpenAPI_service_name_namf_comm, OpenAPI_service_name_namf_evts, OpenAPI_service_name_namf_mt, OpenAPI_service_name_namf_loc, OpenAPI_service_name_namf_mbs_comm, OpenAPI_service_name_namf_mbs_bc, OpenAPI_service_name_namf_aiot, OpenAPI_service_name_nsmf_pdusession, OpenAPI_service_name_nsmf_event_exposure, OpenAPI_service_name_nsmf_nidd, OpenAPI_service_name_nausf_auth, OpenAPI_service_name_nausf_sorprotection, OpenAPI_service_name_nausf_upuprotection, OpenAPI_service_name_nnef_pfdmanagement, OpenAPI_service_name_nnef_smcontext, OpenAPI_service_name_nnef_smservice, OpenAPI_service_name_nnef_eventexposure, OpenAPI_service_name_nnef_eas_deployment, OpenAPI_service_name_nnef_dnai_mapping, OpenAPI_service_name_nnef_traffic_influence_data, OpenAPI_service_name_nnef_ecs_addr_cfg_info, OpenAPI_service_name_nnef_ueid, OpenAPI_service_name_nnef_vfl_inference, OpenAPI_service_name_nnef_inference, OpenAPI_service_name_nnef_vfl_training, OpenAPI_service_name_nnef_training, OpenAPI_service_name__3gpp_cp_parameter_provisioning, OpenAPI_service_name__3gpp_device_triggering, OpenAPI_service_name__3gpp_bdt, OpenAPI_service_name__3gpp_traffic_influence, OpenAPI_service_name__3gpp_chargeable_party, OpenAPI_service_name__3gpp_as_session_with_qos, OpenAPI_service_name__3gpp_msisdn_less_mo_sms, OpenAPI_service_name__3gpp_service_parameter, OpenAPI_service_name__3gpp_monitoring_event, OpenAPI_service_name__3gpp_nidd_configuration_trigger, OpenAPI_service_name__3gpp_nidd, OpenAPI_service_name__3gpp_analyticsexposure, OpenAPI_service_name__3gpp_racs_parameter_provisioning, OpenAPI_service_name__3gpp_ecr_control, OpenAPI_service_name__3gpp_applying_bdt_policy, OpenAPI_service_name__3gpp_mo_lcs_notify, OpenAPI_service_name__3gpp_time_sync, OpenAPI_service_name__3gpp_am_influence, OpenAPI_service_name__3gpp_am_policyauthorization, OpenAPI_service_name__3gpp_akma, OpenAPI_service_name__3gpp_eas_deployment, OpenAPI_service_name__3gpp_iptvconfiguration, OpenAPI_service_name__3gpp_mbs_tmgi, OpenAPI_service_name__3gpp_mbs_session, OpenAPI_service_name__3gpp_authentication, OpenAPI_service_name__3gpp_asti, OpenAPI_service_name__3gpp_pdtq_policy_negotiation, OpenAPI_service_name__3gpp_musa, OpenAPI_service_name__3gpp_5glan_pp, OpenAPI_service_name__3gpp_lpi_pp, OpenAPI_service_name__3gpp_acs_pp, OpenAPI_service_name__3gpp_ecs_address_provision, OpenAPI_service_name__3gpp_data_reporting, OpenAPI_service_name__3gpp_data_reporting_provisioning, OpenAPI_service_name__3gpp_ueid, OpenAPI_service_name__3gpp_mb_us, OpenAPI_service_name__3gpp_mb_ud_ingest, OpenAPI_service_name__3gpp_event_exposure, OpenAPI_service_name__3gpp_mbs_group_msg, OpenAPI_service_name__3gpp_dnai_mapping, OpenAPI_service_name__3gpp_grp_pp, OpenAPI_service_name__3gpp_slice_pp, OpenAPI_service_name__3gpp_ue_address, OpenAPI_service_name__3gpp_ecs_address, OpenAPI_service_name__3gpp_rslppi_pp, OpenAPI_service_name__3gpp_group_message_delivery_mb2, OpenAPI_service_name__3gpp_group_message_delivery_xmb, OpenAPI_service_name__3gpp_network_status_reporting, OpenAPI_service_name__3gpp_pfd_management, OpenAPI_service_name__3gpp_network_parameter_configuration, OpenAPI_service_name__3gpp_addr_pp, OpenAPI_service_name__3gpp_uav_fa, OpenAPI_service_name__3gpp_caginfo_pp, OpenAPI_service_name__3gpp_retrieve_uav_flight, OpenAPI_service_name__3gpp_ims_sm, OpenAPI_service_name__3gpp_ims_ee, OpenAPI_service_name__3gpp_ims_pp, OpenAPI_service_name__3gpp_vfl_training, OpenAPI_service_name__3gpp_vfl_inference, OpenAPI_service_name__3gpp_vfl_nf_discovery, OpenAPI_service_name__3gpp_aiot, OpenAPI_service_name_npcf_am_policy_control, OpenAPI_service_name_npcf_smpolicycontrol, OpenAPI_service_name_npcf_policyauthorization, OpenAPI_service_name_npcf_bdtpolicycontrol, OpenAPI_service_name_npcf_eventexposure, OpenAPI_service_name_npcf_ue_policy_control, OpenAPI_service_name_npcf_am_policyauthorization, OpenAPI_service_name_npcf_pdtq_policy_control, OpenAPI_service_name_npcf_mbspolicycontrol, OpenAPI_service_name_npcf_mbspolicyauth, OpenAPI_service_name_nsmsf_sms, OpenAPI_service_name_nnssf_nsselection, OpenAPI_service_name_nnssf_nssaiavailability, OpenAPI_service_name_nudr_dr, OpenAPI_service_name_nudr_group_id_map, OpenAPI_service_name_nlmf_loc, OpenAPI_service_name_nlmf_broadcast, OpenAPI_service_name_nlmf_dataexposure, OpenAPI_service_name_n5g_eir_eic, OpenAPI_service_name_nbsf_management, OpenAPI_service_name_nchf_spendinglimitcontrol, OpenAPI_service_name_nchf_convergedcharging, OpenAPI_service_name_nchf_offlineonlycharging, OpenAPI_service_name_nnwdaf_eventssubscription, OpenAPI_service_name_nnwdaf_analyticsinfo, OpenAPI_service_name_nnwdaf_datamanagement, OpenAPI_service_name_nnwdaf_mlmodelprovision, OpenAPI_service_name_nnwdaf_mlmodeltraining, OpenAPI_service_name_nnwdaf_mlmodelmonitor, OpenAPI_service_name_nnwdaf_roamingdata, OpenAPI_service_name_nnwdaf_roaminganalytics, OpenAPI_service_name_nnwdaf_vfltraining, OpenAPI_service_name_nnwdaf_vflinference, OpenAPI_service_name_ngmlc_loc, OpenAPI_service_name_nucmf_provisioning, OpenAPI_service_name_nucmf_uecapabilitymanagement, OpenAPI_service_name_nhss_sdm, OpenAPI_service_name_nhss_uecm, OpenAPI_service_name_nhss_ueau, OpenAPI_service_name_nhss_ee, OpenAPI_service_name_nhss_pp, OpenAPI_service_name_nhss_ims_sdm, OpenAPI_service_name_nhss_ims_uecm, OpenAPI_service_name_nhss_ims_ueau, OpenAPI_service_name_nhss_gba_sdm, OpenAPI_service_name_nhss_gba_ueau, OpenAPI_service_name_nsepp_telescopic, OpenAPI_service_name_nsoraf_sor, OpenAPI_service_name_nspaf_secured_packet, OpenAPI_service_name_nudsf_dr, OpenAPI_service_name_nudsf_timer, OpenAPI_service_name_nnssaaf_nssaa, OpenAPI_service_name_nnssaaf_aiw, OpenAPI_service_name_naanf_akma, OpenAPI_service_name_n5gddnmf_discovery, OpenAPI_service_name_nmfaf_3dadatamanagement, OpenAPI_service_name_nmfaf_3cadatamanagement, OpenAPI_service_name_nmfaf_contextmanagement, OpenAPI_service_name_neasdf_dnscontext, OpenAPI_service_name_neasdf_baselinednspattern, OpenAPI_service_name_ndccf_datamanagement, OpenAPI_service_name_ndccf_contextmanagement, OpenAPI_service_name_nnsacf_nsac, OpenAPI_service_name_nnsacf_slice_ee, OpenAPI_service_name_nmbsmf_tmgi, OpenAPI_service_name_nmbsmf_mbssession, OpenAPI_service_name_nadrf_datamanagement, OpenAPI_service_name_nadrf_mlmodelmanagement, OpenAPI_service_name_nbsp_gba, OpenAPI_service_name_ntsctsf_time_sync, OpenAPI_service_name_ntsctsf_qos_tscai, OpenAPI_service_name_ntsctsf_asti, OpenAPI_service_name_npkmf_keyreq, OpenAPI_service_name_npkmf_userid, OpenAPI_service_name_npkmf_discovery, OpenAPI_service_name_nmnpf_npstatus, OpenAPI_service_name_niwmsc_smservice, OpenAPI_service_name_nmbsf_mbs_us, OpenAPI_service_name_nmbsf_mbs_ud_ingest, OpenAPI_service_name_nmbstf_distsession, OpenAPI_service_name_npanf_prosekey, OpenAPI_service_name_npanf_userid, OpenAPI_service_name_nupf_ee, OpenAPI_service_name_nupf_gueip, OpenAPI_service_name_naf_prose, OpenAPI_service_name_naf_eventexposure, OpenAPI_service_name_naf_vfltraining, OpenAPI_service_name_naf_vflinference, OpenAPI_service_name_naf_training, OpenAPI_service_name_naf_inference, OpenAPI_service_name_nmf_mrm, OpenAPI_service_name_nimsas_sec, OpenAPI_service_name_nimsas_mc, OpenAPI_service_name_nimsas_ism, OpenAPI_service_name_nimsas_ee, OpenAPI_service_name_nscp_ee, OpenAPI_service_name_neif_eventexposure, OpenAPI_service_name_naiotf_aiot, OpenAPI_service_name_nadm_dmquery, OpenAPI_service_name_nadm_dmupdate } OpenAPI_service_name_e;
++typedef enum { OpenAPI_service_name_NULL = 0, OpenAPI_service_name_nnrf_nfm, OpenAPI_service_name_nnrf_disc, OpenAPI_service_name_nnrf_oauth2, OpenAPI_service_name_nudm_sdm, OpenAPI_service_name_nudm_uecm, OpenAPI_service_name_nudm_ueau, OpenAPI_service_name_nudm_ee, OpenAPI_service_name_nudm_pp, OpenAPI_service_name_nudm_niddau, OpenAPI_service_name_nudm_mt, OpenAPI_service_name_nudm_ssau, OpenAPI_service_name_nudm_rsds, OpenAPI_service_name_nudm_ueid, OpenAPI_service_name_namf_comm, OpenAPI_service_name_namf_evts, OpenAPI_service_name_namf_mt, OpenAPI_service_name_namf_loc, OpenAPI_service_name_namf_mbs_comm, OpenAPI_service_name_namf_mbs_bc, OpenAPI_service_name_namf_aiot, OpenAPI_service_name_nsmf_pdusession, OpenAPI_service_name_nsmf_event_exposure, OpenAPI_service_name_nsmf_nidd, OpenAPI_service_name_nausf_auth, OpenAPI_service_name_nausf_sorprotection, OpenAPI_service_name_nausf_upuprotection, OpenAPI_service_name_nnef_pfdmanagement, OpenAPI_service_name_nnef_smcontext, OpenAPI_service_name_nnef_smservice, OpenAPI_service_name_nnef_eventexposure, OpenAPI_service_name_nnef_eas_deployment, OpenAPI_service_name_nnef_dnai_mapping, OpenAPI_service_name_nnef_traffic_influence_data, OpenAPI_service_name_nnef_ecs_addr_cfg_info, OpenAPI_service_name_nnef_ueid, OpenAPI_service_name_nnef_vfl_inference, OpenAPI_service_name_nnef_inference, OpenAPI_service_name_nnef_vfl_training, OpenAPI_service_name_nnef_training, OpenAPI_service_name__3gpp_cp_parameter_provisioning, OpenAPI_service_name__3gpp_device_triggering, OpenAPI_service_name__3gpp_bdt, OpenAPI_service_name__3gpp_traffic_influence, OpenAPI_service_name__3gpp_chargeable_party, OpenAPI_service_name__3gpp_as_session_with_qos, OpenAPI_service_name__3gpp_msisdn_less_mo_sms, OpenAPI_service_name__3gpp_service_parameter, OpenAPI_service_name__3gpp_monitoring_event, OpenAPI_service_name__3gpp_nidd_configuration_trigger, OpenAPI_service_name__3gpp_nidd, OpenAPI_service_name__3gpp_analyticsexposure, OpenAPI_service_name__3gpp_racs_parameter_provisioning, OpenAPI_service_name__3gpp_ecr_control, OpenAPI_service_name__3gpp_applying_bdt_policy, OpenAPI_service_name__3gpp_mo_lcs_notify, OpenAPI_service_name__3gpp_time_sync, OpenAPI_service_name__3gpp_am_influence, OpenAPI_service_name__3gpp_am_policyauthorization, OpenAPI_service_name__3gpp_akma, OpenAPI_service_name__3gpp_eas_deployment, OpenAPI_service_name__3gpp_iptvconfiguration, OpenAPI_service_name__3gpp_mbs_tmgi, OpenAPI_service_name__3gpp_mbs_session, OpenAPI_service_name__3gpp_authentication, OpenAPI_service_name__3gpp_asti, OpenAPI_service_name__3gpp_pdtq_policy_negotiation, OpenAPI_service_name__3gpp_musa, OpenAPI_service_name__3gpp_5glan_pp, OpenAPI_service_name__3gpp_lpi_pp, OpenAPI_service_name__3gpp_acs_pp, OpenAPI_service_name__3gpp_ecs_address_provision, OpenAPI_service_name__3gpp_data_reporting, OpenAPI_service_name__3gpp_data_reporting_provisioning, OpenAPI_service_name__3gpp_ueid, OpenAPI_service_name__3gpp_mb_us, OpenAPI_service_name__3gpp_mb_ud_ingest, OpenAPI_service_name__3gpp_event_exposure, OpenAPI_service_name__3gpp_mbs_group_msg, OpenAPI_service_name__3gpp_dnai_mapping, OpenAPI_service_name__3gpp_grp_pp, OpenAPI_service_name__3gpp_slice_pp, OpenAPI_service_name__3gpp_ue_address, OpenAPI_service_name__3gpp_ecs_address, OpenAPI_service_name__3gpp_rslppi_pp, OpenAPI_service_name__3gpp_group_message_delivery_mb2, OpenAPI_service_name__3gpp_group_message_delivery_xmb, OpenAPI_service_name__3gpp_network_status_reporting, OpenAPI_service_name__3gpp_pfd_management, OpenAPI_service_name__3gpp_network_parameter_configuration, OpenAPI_service_name__3gpp_addr_pp, OpenAPI_service_name__3gpp_uav_fa, OpenAPI_service_name__3gpp_caginfo_pp, OpenAPI_service_name__3gpp_retrieve_uav_flight, OpenAPI_service_name__3gpp_ims_sm, OpenAPI_service_name__3gpp_ims_ee, OpenAPI_service_name__3gpp_ims_pp, OpenAPI_service_name__3gpp_vfl_training, OpenAPI_service_name__3gpp_vfl_inference, OpenAPI_service_name__3gpp_vfl_nf_discovery, OpenAPI_service_name__3gpp_aiot, OpenAPI_service_name_npcf_am_policy_control, OpenAPI_service_name_npcf_smpolicycontrol, OpenAPI_service_name_npcf_policyauthorization, OpenAPI_service_name_npcf_bdtpolicycontrol, OpenAPI_service_name_npcf_eventexposure, OpenAPI_service_name_npcf_ue_policy_control, OpenAPI_service_name_npcf_am_policyauthorization, OpenAPI_service_name_npcf_pdtq_policy_control, OpenAPI_service_name_npcf_mbspolicycontrol, OpenAPI_service_name_npcf_mbspolicyauth, OpenAPI_service_name_nsmsf_sms, OpenAPI_service_name_nnssf_nsselection, OpenAPI_service_name_nnssf_nssaiavailability, OpenAPI_service_name_nudr_dr, OpenAPI_service_name_nudr_group_id_map, OpenAPI_service_name_nlmf_loc, OpenAPI_service_name_nlmf_broadcast, OpenAPI_service_name_nlmf_dataexposure, OpenAPI_service_name_n5g_eir_eic, OpenAPI_service_name_nbsf_management, OpenAPI_service_name_nchf_spendinglimitcontrol, OpenAPI_service_name_nchf_convergedcharging, OpenAPI_service_name_nchf_offlineonlycharging, OpenAPI_service_name_nnwdaf_eventssubscription, OpenAPI_service_name_nnwdaf_analyticsinfo, OpenAPI_service_name_nnwdaf_datamanagement, OpenAPI_service_name_nnwdaf_mlmodelprovision, OpenAPI_service_name_nnwdaf_mlmodeltraining, OpenAPI_service_name_nnwdaf_mlmodelmonitor, OpenAPI_service_name_nnwdaf_roamingdata, OpenAPI_service_name_nnwdaf_roaminganalytics, OpenAPI_service_name_nnwdaf_vfltraining, OpenAPI_service_name_nnwdaf_vflinference, OpenAPI_service_name_ngmlc_loc, OpenAPI_service_name_nucmf_provisioning, OpenAPI_service_name_nucmf_uecapabilitymanagement, OpenAPI_service_name_nhss_sdm, OpenAPI_service_name_nhss_uecm, OpenAPI_service_name_nhss_ueau, OpenAPI_service_name_nhss_ee, OpenAPI_service_name_nhss_pp, OpenAPI_service_name_nhss_ims_sdm, OpenAPI_service_name_nhss_ims_uecm, OpenAPI_service_name_nhss_ims_ueau, OpenAPI_service_name_nhss_gba_sdm, OpenAPI_service_name_nhss_gba_ueau, OpenAPI_service_name_nsepp_telescopic, OpenAPI_service_name_nsoraf_sor, OpenAPI_service_name_nspaf_secured_packet, OpenAPI_service_name_nudsf_dr, OpenAPI_service_name_nudsf_timer, OpenAPI_service_name_nnssaaf_nssaa, OpenAPI_service_name_nnssaaf_aiw, OpenAPI_service_name_naanf_akma, OpenAPI_service_name_n5gddnmf_discovery, OpenAPI_service_name_nmfaf_3dadatamanagement, OpenAPI_service_name_nmfaf_3cadatamanagement, OpenAPI_service_name_nmfaf_contextmanagement, OpenAPI_service_name_neasdf_dnscontext, OpenAPI_service_name_neasdf_baselinednspattern, OpenAPI_service_name_ndccf_datamanagement, OpenAPI_service_name_ndccf_contextmanagement, OpenAPI_service_name_nnsacf_nsac, OpenAPI_service_name_nnsacf_slice_ee, OpenAPI_service_name_nmbsmf_tmgi, OpenAPI_service_name_nmbsmf_mbssession, OpenAPI_service_name_nadrf_datamanagement, OpenAPI_service_name_nadrf_mlmodelmanagement, OpenAPI_service_name_nbsp_gba, OpenAPI_service_name_ntsctsf_time_sync, OpenAPI_service_name_ntsctsf_qos_tscai, OpenAPI_service_name_ntsctsf_asti, OpenAPI_service_name_npkmf_keyreq, OpenAPI_service_name_npkmf_userid, OpenAPI_service_name_npkmf_discovery, OpenAPI_service_name_nmnpf_npstatus, OpenAPI_service_name_niwmsc_smservice, OpenAPI_service_name_nmbsf_mbs_us, OpenAPI_service_name_nmbsf_mbs_ud_ingest, OpenAPI_service_name_nmbstf_distsession, OpenAPI_service_name_npanf_prosekey, OpenAPI_service_name_npanf_userid, OpenAPI_service_name_nupf_ee, OpenAPI_service_name_nupf_gueip, OpenAPI_service_name_naf_prose, OpenAPI_service_name_naf_eventexposure, OpenAPI_service_name_naf_vfltraining, OpenAPI_service_name_naf_vflinference, OpenAPI_service_name_naf_training, OpenAPI_service_name_naf_inference, OpenAPI_service_name_nmf_mrm, OpenAPI_service_name_nimsas_sec, OpenAPI_service_name_nimsas_mc, OpenAPI_service_name_nimsas_ism, OpenAPI_service_name_nimsas_ee, OpenAPI_service_name_nscp_ee, OpenAPI_service_name_neif_eventexposure, OpenAPI_service_name_naiotf_aiot, OpenAPI_service_name_nadm_dmquery, OpenAPI_service_name_nadm_dmupdate, OpenAPI_service_name_nipsmgw_smservice } OpenAPI_service_name_e;
+ 
+ char* OpenAPI_service_name_ToString(OpenAPI_service_name_e service_name);
+ 
+diff --git a/lib/sbi/types.c b/lib/sbi/types.c
+index aa9c438d7..c730b94d3 100644
+--- a/lib/sbi/types.c
++++ b/lib/sbi/types.c
+@@ -67,6 +67,8 @@ static OpenAPI_nf_type_e nf_type_from_special_prefix(const char *prefix)
+         return OpenAPI_nf_type_GBA_BSF;
+     if (strcmp(prefix, "niwmsc") == 0)
+         return OpenAPI_nf_type_SMS_IWMSC;
++    if (strcmp(prefix, "nipsmgw") == 0)
++        return OpenAPI_nf_type_IP_SM_GW;
+ 
+     return OpenAPI_nf_type_NULL;
+ }
+diff --git a/lib/sbi/types.h b/lib/sbi/types.h
+index acddd5a81..4dbc9e743 100644
+--- a/lib/sbi/types.h
++++ b/lib/sbi/types.h
+@@ -37,7 +37,7 @@ extern "C" {
+ #define OGS_SBI_SERVICE_NAME_NSMF_CALLBACK "nsmf-callback"
+ #define OGS_SBI_SERVICE_NAME_NAMF_OAM "namf-oam"
+ 
+-#define OGS_SBI_MAX_NUM_OF_SERVICE_NAME (OpenAPI_service_name_nadm_dmupdate + 1)
++#define OGS_SBI_MAX_NUM_OF_SERVICE_NAME (OpenAPI_service_name_nipsmgw_smservice + 1)
+ 
+ /*
+  * Internal service-name IDs not defined in OpenAPI_service_name_e
+diff --git a/src/udm/context.c b/src/udm/context.c
+index 7c30ac8dd..e1674b1be 100644
+--- a/src/udm/context.c
++++ b/src/udm/context.c
+@@ -19,6 +19,7 @@
+ 
+ #include "sbi-path.h"
+ #include "udm-upu.h"
++#include "udm-sms.h"
+ 
+ static udm_context_t self;
+ 
+@@ -67,6 +68,7 @@ void udm_context_final(void)
+ 
+     udm_ue_remove_all();
+     udm_upu_final();
++    udm_sms_final();
+ 
+     ogs_assert(self.suci_hash);
+     ogs_hash_destroy(self.suci_hash);
+@@ -133,6 +135,13 @@ int udm_context_parse_config(void)
+                     /* handle config in sbi library */
+                 } else if (!strcmp(udm_key, "discovery")) {
+                     /* handle config in sbi library */
++                } else if (!strcmp(udm_key, "sms_sbi")) {
++                    int sms_sbi = ogs_yaml_iter_bool(&udm_iter);
++                    if (sms_sbi < 0) {
++                        ogs_error("Cannot read udm.sms_sbi");
++                        return OGS_ERROR;
++                    }
++                    self.sms_sbi = sms_sbi;
+                 } else if (!strcmp(udm_key, "hnet")) {
+                     rv = ogs_sbi_context_parse_hnet_config(&udm_iter);
+                     if (rv != OGS_OK) return rv;
+diff --git a/src/udm/context.h b/src/udm/context.h
+index eeae1fe16..8d69bbeb4 100644
+--- a/src/udm/context.h
++++ b/src/udm/context.h
+@@ -42,6 +42,7 @@ typedef struct udm_context_s {
+     ogs_hash_t      *supi_hash;
+     ogs_hash_t      *sdm_subscription_id_hash;
+ 
++    bool            sms_sbi;    /* SBI-based SMS (TS 23.540), udm-sms.c */
+ } udm_context_t;
+ 
+ struct udm_ue_s {
+diff --git a/src/udm/meson.build b/src/udm/meson.build
+index f51313827..5a391e5eb 100644
+--- a/src/udm/meson.build
++++ b/src/udm/meson.build
+@@ -30,6 +30,7 @@ libudm_sources = files('''
+     sbi-path.c
+     udm-sm.c
+     udm-upu.c
++    udm-sms.c
+ 
+     init.c
+ '''.split())
+diff --git a/src/udm/nnrf-handler.c b/src/udm/nnrf-handler.c
+index e552173a8..1ef41c165 100644
+--- a/src/udm/nnrf-handler.c
++++ b/src/udm/nnrf-handler.c
+@@ -19,6 +19,7 @@
+ 
+ #include "sbi-path.h"
+ #include "nnrf-handler.h"
++#include "udm-sms.h"
+ 
+ void udm_nnrf_handle_nf_discover(
+         ogs_sbi_xact_t *xact, ogs_sbi_message_t *recvmsg)
+@@ -67,7 +68,9 @@ void udm_nnrf_handle_nf_discover(
+         return;
+     }
+ 
+-    if (sbi_object->type == OGS_SBI_OBJ_UE_TYPE) {
++    if (udm_sms_is_xact(xact)) {
++        /* SMS: not bound to a UE context */
++    } else if (sbi_object->type == OGS_SBI_OBJ_UE_TYPE) {
+         udm_ue = udm_ue_find_by_id(sbi_object_id);
+         ogs_assert(udm_ue);
+     } else if (sbi_object->type == OGS_SBI_OBJ_SESS_TYPE) {
+diff --git a/src/udm/sbi-path.c b/src/udm/sbi-path.c
+index 0cb7ca513..1cc09c86f 100644
+--- a/src/udm/sbi-path.c
++++ b/src/udm/sbi-path.c
+@@ -35,6 +35,19 @@ int udm_sbi_open(void)
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_AMF);
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_SMF);
+     ogs_sbi_nf_instance_add_allowed_nf_type(nf_instance, OpenAPI_nf_type_AUSF);
++    if (udm_self()->sms_sbi) {
++        /* SBI-based SMS (TS 23.540); the HSS registers IP-SM-GWs */
++        ogs_sbi_nf_instance_add_allowed_nf_type(
++                nf_instance, OpenAPI_nf_type_SMSF);
++        ogs_sbi_nf_instance_add_allowed_nf_type(
++                nf_instance, OpenAPI_nf_type_SMS_GMSC);
++        ogs_sbi_nf_instance_add_allowed_nf_type(
++                nf_instance, OpenAPI_nf_type_SMS_IWMSC);
++        ogs_sbi_nf_instance_add_allowed_nf_type(
++                nf_instance, OpenAPI_nf_type_IP_SM_GW);
++        ogs_sbi_nf_instance_add_allowed_nf_type(
++                nf_instance, OpenAPI_nf_type_HSS);
++    }
+ 
+     /* Build NF service information. It will be transmitted to NRF. */
+     if (ogs_sbi_nf_service_is_available(OpenAPI_service_name_nudm_ueau)) {
+@@ -54,6 +67,16 @@ int udm_sbi_open(void)
+                     service, OGS_SBI_API_V1, OGS_SBI_API_V1_0_0, NULL);
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_AMF);
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_SMF);
++        if (udm_self()->sms_sbi) {
++            ogs_sbi_nf_service_add_allowed_nf_type(
++                    service, OpenAPI_nf_type_SMSF);
++            ogs_sbi_nf_service_add_allowed_nf_type(
++                    service, OpenAPI_nf_type_SMS_GMSC);
++            ogs_sbi_nf_service_add_allowed_nf_type(
++                    service, OpenAPI_nf_type_IP_SM_GW);
++            ogs_sbi_nf_service_add_allowed_nf_type(
++                    service, OpenAPI_nf_type_HSS);
++        }
+     }
+ 
+     if (ogs_sbi_nf_service_is_available(OpenAPI_service_name_nudm_sdm)) {
+@@ -64,6 +87,39 @@ int udm_sbi_open(void)
+                     service, OGS_SBI_API_V2, OGS_SBI_API_V2_0_0, NULL);
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_AMF);
+         ogs_sbi_nf_service_add_allowed_nf_type(service, OpenAPI_nf_type_SMF);
++        if (udm_self()->sms_sbi)
++            ogs_sbi_nf_service_add_allowed_nf_type(
++                    service, OpenAPI_nf_type_SMSF);
++    }
++
++    if (udm_self()->sms_sbi &&
++            ogs_sbi_nf_service_is_available(OpenAPI_service_name_nudm_ee)) {
++        service = ogs_sbi_nf_service_build_default(
++                    nf_instance, OpenAPI_service_name_nudm_ee);
++        ogs_assert(service);
++        ogs_sbi_nf_service_add_version(
++                    service, OGS_SBI_API_V1, OGS_SBI_API_V1_0_0, NULL);
++        ogs_sbi_nf_service_add_allowed_nf_type(
++                service, OpenAPI_nf_type_SMS_GMSC);
++        ogs_sbi_nf_service_add_allowed_nf_type(
++                service, OpenAPI_nf_type_SMS_IWMSC);
++        ogs_sbi_nf_service_add_allowed_nf_type(
++                service, OpenAPI_nf_type_IP_SM_GW);
++        ogs_sbi_nf_service_add_allowed_nf_type(
++                service, OpenAPI_nf_type_HSS);
++    }
++
++    if (udm_self()->sms_sbi &&
++            ogs_sbi_nf_service_is_available(OpenAPI_service_name_nudm_rsds)) {
++        service = ogs_sbi_nf_service_build_default(
++                    nf_instance, OpenAPI_service_name_nudm_rsds);
++        ogs_assert(service);
++        ogs_sbi_nf_service_add_version(
++                    service, OGS_SBI_API_V1, OGS_SBI_API_V1_0_0, NULL);
++        ogs_sbi_nf_service_add_allowed_nf_type(
++                service, OpenAPI_nf_type_SMS_GMSC);
++        ogs_sbi_nf_service_add_allowed_nf_type(
++                service, OpenAPI_nf_type_IP_SM_GW);
+     }
+ 
+     /* Initialize NRF NF Instance */
+diff --git a/src/udm/udm-sm.c b/src/udm/udm-sm.c
+index bf31578ea..12db434c2 100644
+--- a/src/udm/udm-sm.c
++++ b/src/udm/udm-sm.c
+@@ -19,6 +19,7 @@
+ 
+ #include "sbi-path.h"
+ #include "udm-upu.h"
++#include "udm-sms.h"
+ #include "nnrf-handler.h"
+ 
+ void udm_state_initial(ogs_fsm_t *s, udm_event_t *e)
+@@ -90,6 +91,12 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+             break;
+         }
+ 
++        /* SBI-based SMS (udm.sms_sbi) */
++        if (udm_sms_is_request(request)) {
++            udm_sms_handle_request(stream, request);
++            break;
++        }
++
+         rv = ogs_sbi_parse_request(&message, request);
+         if (rv != OGS_OK) {
+             /* 'message' buffer is released in ogs_sbi_parse_request() */
+@@ -302,6 +309,14 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+             break;
+         }
+ 
++        /* UDR identity-data and Nipsmgw_SMService answers (SMS) */
++        if (udm_sms_is_response(response)) {
++            udm_sms_handle_response(response,
++                    OGS_POINTER_TO_UINT(e->h.sbi.data));
++            ogs_sbi_response_free(response);
++            break;
++        }
++
+         rv = ogs_sbi_parse_response(&message, response);
+         if (rv != OGS_OK) {
+             ogs_error("cannot parse HTTP response");
+@@ -666,6 +681,10 @@ void udm_state_operational(ogs_fsm_t *s, udm_event_t *e)
+                 udm_upu_handle_timeout(sbi_xact);
+                 break;
+             }
++            if (udm_sms_is_xact(sbi_xact)) {
++                udm_sms_handle_timeout(sbi_xact);
++                break;
++            }
+ 
+             ogs_assert(sbi_xact->assoc_stream_id >= OGS_MIN_POOL_ID &&
+                     sbi_xact->assoc_stream_id <= OGS_MAX_POOL_ID);
+diff --git a/src/udm/udm-sms.c b/src/udm/udm-sms.c
+new file mode 100644
+index 000000000..9b71de879
+--- /dev/null
++++ b/src/udm/udm-sms.c
+@@ -0,0 +1,1639 @@
++/*
++ * SBI-based SMS (TS 23.540), UDM side. On with udm.sms_sbi: true.
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ *
++ * Nudm_UECM (TS 29.503 6.2):
++ *   PUT|GET|DELETE|PATCH {ueId}/registrations/smsf-3gpp-access
++ *   PUT|GET|DELETE       {ueId}/registrations/ip-sm-gw
++ *   POST                 {ueId}/registrations/send-routing-info-sm
++ * Nudm_SDM: GET {supi}/sms-data, GET {supi}/sms-mng-data
++ * Nudm_EE:  POST {ueIdentity}/ee-subscriptions, DELETE .../{subscriptionId}
++ *           for UE_REACHABILITY_FOR_SMS and UE_MEMORY_AVAILABLE_FOR_SMS
++ * Nudm_RSDS: POST {ueIdentity}/sm-delivery-status
++ *
++ * The UDR's identity-data resolves a GPSI to the SUPI and tells whether the
++ * subscriber exists. Registrations and EE subscriptions are kept in memory,
++ * apart from the UE contexts of the authentication and AMF procedures: an
++ * SMS-GMSC can ask about a UE that never authenticated through this UDM.
++ * They are lost when the UDM restarts.
++ *
++ * send-routing-info-sm with an IP-SM-GW and an SMSF registered first gives
++ * the SMSF to the IP-SM-GW with Nipsmgw_SMService_RoutingInfo (TS 29.577
++ * 5.2.2.2); if that fails, the SMS-GMSC gets an error (TS 23.540 5.1.6).
++ */
++
++#include "udm-sms.h"
++#include "sbi-path.h"
++
++#include "model/smsf_registration.h"
++#include "model/smsf_registration_modification.h"
++#include "model/ip_sm_gw_registration.h"
++
++#define IPSMGW_SERVICE "nipsmgw-smservice"
++#define RESOURCE_IDENTITY_DATA "identity-data"
++
++/* not in lib/sbi */
++#define HTTP_STATUS_UNPROCESSABLE_ENTITY 422
++
++/* IpSmGwGuidance when the IP-SM-GW gives none (TS 29.503: 30..600 s) */
++#define GUIDANCE_MIN_DELIVERY_TIME 30
++#define GUIDANCE_RECOMM_DELIVERY_TIME 60
++
++#define EV_REACHABILITY "UE_REACHABILITY_FOR_SMS"
++#define EV_MEMORY "UE_MEMORY_AVAILABLE_FOR_SMS"
++#define CFG_OVER_NAS "REACHABILITY_FOR_SMS_OVER_NAS"
++#define CFG_OVER_IP "REACHABILITY_FOR_SMS_OVER_IP"
++
++typedef struct sms_ue_s {
++    char *supi;
++    OpenAPI_smsf_registration_t *smsf;          /* 3GPP access */
++    OpenAPI_ip_sm_gw_registration_t *ipsmgw;
++} sms_ue_t;
++
++/* a Nudm_EE subscription to the SMS events */
++typedef struct sms_ee_s {
++    ogs_lnode_t lnode;
++    char *id;
++    char *supi;
++    char *callback;
++    cJSON *configs;     /* the SMS monitoringConfigurations, by referenceId */
++} sms_ee_t;
++
++typedef enum {
++    OP_SMSF_PUT = 1,
++    OP_SMSF_GET,
++    OP_IPSMGW_PUT,
++    OP_IPSMGW_GET,
++    OP_SRI,
++    OP_SMS_DATA,
++    OP_SMS_MNG_DATA,
++    OP_EE_POST,
++    OP_RSDS,
++} sms_op_e;
++
++/* a request waiting for the UDR or the IP-SM-GW */
++typedef struct sms_op_s {
++    sms_op_e kind;
++    ogs_pool_id_t stream_id;
++    char *ue_id;                /* as in the URI */
++    char *supi;                 /* from the UDR */
++    char *gpsi;
++    bool ipsmgw_stage;          /* waiting for the IP-SM-GW */
++    bool guidance_ind;          /* RoutingInfoSmRequest.ipSmGwInd */
++    OpenAPI_smsf_registration_t *smsf;
++    OpenAPI_ip_sm_gw_registration_t *ipsmgw;
++    cJSON *ee;                  /* EeSubscription */
++    cJSON *ee_configs;          /* its SMS monitoringConfigurations */
++    cJSON *ee_failed;           /* failedMonitoringConfigs */
++} sms_op_t;
++
++static ogs_sbi_object_t sms_sbi;    /* owner of the UDR, IP-SM-GW xacts */
++static ogs_hash_t *ue_hash;         /* SUPI -> sms_ue_t */
++static OGS_LIST(ee_list);
++
++/* imsi-<digits>, or nai-, gci-, gli- with a value */
++static bool supi_is_valid(const char *id)
++{
++    if (!strncmp(id, "imsi-", 5))
++        return ogs_imsi_bcd_is_valid(id + 5);
++    if (!strncmp(id, "nai-", 4) || !strncmp(id, "gci-", 4) ||
++            !strncmp(id, "gli-", 4))
++        return strlen(id) > 4;
++    return false;
++}
++
++/*********************************************************************
++ * state
++ *********************************************************************/
++
++static sms_ue_t *ue_find(const char *supi)
++{
++    return ue_hash ? ogs_hash_get(ue_hash, supi, strlen(supi)) : NULL;
++}
++
++static sms_ue_t *ue_get(const char *supi)
++{
++    sms_ue_t *ue = ue_find(supi);
++
++    if (ue)
++        return ue;
++    if (!ue_hash) {
++        ue_hash = ogs_hash_make();
++        ogs_assert(ue_hash);
++    }
++    ue = ogs_calloc(1, sizeof(*ue));
++    ogs_assert(ue);
++    ue->supi = ogs_strdup(supi);
++    ogs_assert(ue->supi);
++    ogs_hash_set(ue_hash, ue->supi, strlen(ue->supi), ue);
++    return ue;
++}
++
++static void ue_free(sms_ue_t *ue)
++{
++    if (ue->smsf)
++        OpenAPI_smsf_registration_free(ue->smsf);
++    if (ue->ipsmgw)
++        OpenAPI_ip_sm_gw_registration_free(ue->ipsmgw);
++    ogs_free(ue->supi);
++    ogs_free(ue);
++}
++
++/* drop the entry once it holds no registration */
++static void ue_check(sms_ue_t *ue)
++{
++    if (ue->smsf || ue->ipsmgw)
++        return;
++    ogs_hash_set(ue_hash, ue->supi, strlen(ue->supi), NULL);
++    ue_free(ue);
++}
++
++static void ee_remove(sms_ee_t *ee)
++{
++    ogs_list_remove(&ee_list, ee);
++    ogs_free(ee->id);
++    ogs_free(ee->supi);
++    ogs_free(ee->callback);
++    cJSON_Delete(ee->configs);
++    ogs_free(ee);
++}
++
++static void op_free(sms_op_t *op)
++{
++    if (!op)
++        return;
++    ogs_free(op->ue_id);
++    if (op->supi)
++        ogs_free(op->supi);
++    if (op->gpsi)
++        ogs_free(op->gpsi);
++    if (op->smsf)
++        OpenAPI_smsf_registration_free(op->smsf);
++    if (op->ipsmgw)
++        OpenAPI_ip_sm_gw_registration_free(op->ipsmgw);
++    cJSON_Delete(op->ee);
++    cJSON_Delete(op->ee_configs);
++    cJSON_Delete(op->ee_failed);
++    ogs_free(op);
++}
++
++static void op_free_cb(void *data)
++{
++    op_free(data);
++}
++
++void udm_sms_final(void)
++{
++    ogs_hash_index_t *hi = NULL;
++    sms_ee_t *ee = NULL, *next = NULL;
++
++    ogs_sbi_xact_remove_all(&sms_sbi);
++    ogs_sbi_object_free(&sms_sbi);
++
++    ogs_list_for_each_safe(&ee_list, next, ee)
++        ee_remove(ee);
++    if (!ue_hash)
++        return;
++    for (hi = ogs_hash_first(ue_hash); hi; hi = ogs_hash_next(hi))
++        ue_free(ogs_hash_this_val(hi));     /* the key: not used again */
++    ogs_hash_destroy(ue_hash);
++    ue_hash = NULL;
++}
++
++/*********************************************************************
++ * answers
++ *********************************************************************/
++
++static void send_json(ogs_sbi_stream_t *stream, int status, cJSON *body,
++        char *location)
++{
++    ogs_sbi_response_t *response = NULL;
++    char *json = NULL;
++
++    response = ogs_sbi_response_new();
++    ogs_assert(response);
++    response->status = status;
++    if (body) {
++        json = cJSON_PrintUnformatted(body);
++        ogs_assert(json);
++        response->http.content = ogs_strdup(json);
++        ogs_assert(response->http.content);
++        response->http.content_length = strlen(json);
++        cJSON_free(json);
++        ogs_sbi_header_set(response->http.headers,
++                OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    }
++    if (location)
++        ogs_sbi_header_set(response->http.headers, OGS_SBI_LOCATION,
++                location);
++    ogs_assert(true == ogs_sbi_server_send_response(stream, response));
++}
++
++static void send_error(ogs_sbi_stream_t *stream, int status,
++        const char *title, const char *detail, const char *cause)
++{
++    ogs_assert(true == ogs_sbi_server_send_error(
++                stream, status, NULL, title, detail, cause));
++}
++
++/* the answer of an operation that waited: its stream can be gone */
++static ogs_sbi_stream_t *op_stream(sms_op_t *op)
++{
++    ogs_sbi_stream_t *stream = ogs_sbi_stream_find_by_id(op->stream_id);
++
++    if (!stream)
++        ogs_warn("[%s] SMS: the requester's stream is gone", op->ue_id);
++    return stream;
++}
++
++static void op_error(sms_op_t *op, int status,
++        const char *title, const char *detail, const char *cause)
++{
++    ogs_sbi_stream_t *stream = op_stream(op);
++
++    if (stream)
++        send_error(stream, status, title, detail, cause);
++}
++
++/* {apiRoot}/<service>/<version>/<c0>/<c1>/<c2> of this UDM */
++static char *location(ogs_sbi_stream_t *stream, const char *service,
++        const char *version, const char *c0, const char *c1, const char *c2)
++{
++    ogs_sbi_server_t *server = ogs_sbi_server_from_stream(stream);
++    ogs_sbi_header_t header;
++
++    ogs_assert(server);
++    memset(&header, 0, sizeof(header));
++    header.service.name = (char *)service;
++    header.api.version = (char *)version;
++    header.resource.component[0] = (char *)c0;
++    header.resource.component[1] = (char *)c1;
++    header.resource.component[2] = (char *)c2;
++    return ogs_sbi_server_uri(server, &header);
++}
++
++/*********************************************************************
++ * requests to the UDR and the IP-SM-GW
++ *********************************************************************/
++
++/* GET {udr}/nudr-dr/v1/subscription-data/{ueId}/identity-data */
++static ogs_sbi_request_t *build_identity(sms_op_t *op, void *data)
++{
++    ogs_sbi_message_t message;
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)OGS_SBI_HTTP_METHOD_GET;
++    message.h.service.name =
++        OpenAPI_service_name_ToString(OpenAPI_service_name_nudr_dr);
++    message.h.api.version = (char *)OGS_SBI_API_V1;
++    message.h.resource.component[0] =
++        (char *)OGS_SBI_RESOURCE_NAME_SUBSCRIPTION_DATA;
++    message.h.resource.component[1] = op->ue_id;
++    message.h.resource.component[2] = (char *)RESOURCE_IDENTITY_DATA;
++    return ogs_sbi_build_request(&message);
++}
++
++/* the IP-SM-GW's apiRoot when it registered without an NF instance ID */
++static char *ipsmgw_apiroot(OpenAPI_ip_sm_gw_registration_t *reg)
++{
++    if (reg->ipsmgw_fqdn)
++        return ogs_msprintf("http://%s", reg->ipsmgw_fqdn);
++    if (reg->ipsmgw_ipv4)
++        return ogs_msprintf("http://%s", reg->ipsmgw_ipv4);
++    if (reg->ipsmgw_ipv6)
++        return ogs_msprintf("http://[%s]", reg->ipsmgw_ipv6);
++    return NULL;
++}
++
++/* PUT {ipsmgw}/nipsmgw-smservice/v1/mt-sm-infos/{gpsi} CreateRoutingData */
++static ogs_sbi_request_t *build_routing_info(sms_op_t *op, void *data)
++{
++    sms_ue_t *ue = ue_find(op->supi);
++    ogs_sbi_message_t message;
++    ogs_sbi_request_t *request = NULL;
++    cJSON *body = NULL;
++    char *json = NULL, *apiroot = NULL;
++
++    if (!ue || !ue->smsf || !ue->ipsmgw)
++        return NULL;
++
++    memset(&message, 0, sizeof(message));
++    message.h.method = (char *)OGS_SBI_HTTP_METHOD_PUT;
++    if (ue->ipsmgw->nf_instance_id) {
++        message.h.service.name = (char *)IPSMGW_SERVICE;
++        message.h.api.version = (char *)OGS_SBI_API_V1;
++        message.h.resource.component[0] = (char *)"mt-sm-infos";
++        message.h.resource.component[1] = op->gpsi;
++    } else {
++        apiroot = ipsmgw_apiroot(ue->ipsmgw);
++        if (!apiroot)
++            return NULL;
++        message.h.uri = ogs_msprintf("%s/" IPSMGW_SERVICE
++                "/v1/mt-sm-infos/%s", apiroot, op->gpsi);
++        ogs_assert(message.h.uri);
++        ogs_free(apiroot);
++    }
++    request = ogs_sbi_build_request(&message);
++    if (message.h.uri)
++        ogs_free(message.h.uri);
++    if (!request)
++        return NULL;
++
++    /* CreateRoutingData (TS 29.577 6.1.6.2.2) */
++    body = cJSON_CreateObject();
++    ogs_assert(body);
++    cJSON_AddStringToObject(body, "smsfId", ue->smsf->smsf_instance_id);
++    cJSON_AddItemToObject(body, "smsf3Gpp",
++            OpenAPI_smsf_registration_convertToJSON(ue->smsf));
++    cJSON_AddStringToObject(body, "supi", op->supi);
++    cJSON_AddBoolToObject(body, "ipSmGwGuidanceInd", op->guidance_ind);
++    json = cJSON_PrintUnformatted(body);
++    cJSON_Delete(body);
++    ogs_assert(json);
++    request->http.content = ogs_strdup(json);
++    ogs_assert(request->http.content);
++    request->http.content_length = strlen(json);
++    cJSON_free(json);
++    ogs_sbi_header_set(request->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    return request;
++}
++
++/* the xact owns op until it is detached or removed */
++static bool op_send(sms_op_t *op, OpenAPI_service_name_e service,
++        ogs_sbi_discovery_option_t *discovery_option,
++        ogs_sbi_request_t *(*build)(sms_op_t *op, void *data))
++{
++    ogs_sbi_xact_t *xact = NULL;
++
++    xact = ogs_sbi_xact_add(OGS_MIN_POOL_ID, &sms_sbi, service,
++            discovery_option, (ogs_sbi_build_f)build, op, NULL);
++    if (!xact)
++        return false;
++    xact->user_data = op;
++    xact->user_data_free = op_free_cb;
++    if (ogs_sbi_discover_and_send(xact) != OGS_OK) {
++        xact->user_data = NULL;
++        ogs_sbi_xact_remove(xact);
++        return false;
++    }
++    return true;
++}
++
++static void op_lookup(sms_op_t *op)
++{
++    if (op_send(op, OpenAPI_service_name_nudr_dr, NULL, build_identity))
++        return;
++    ogs_error("[%s] SMS: identity-data not sent to the UDR", op->ue_id);
++    op_error(op, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++            "UDR not reachable", op->ue_id, NULL);
++    op_free(op);
++}
++
++/* client for a URI that the UDM was given (IP-SM-GW, EE callback) */
++static ogs_sbi_client_t *uri_client(const char *uri)
++{
++    ogs_sbi_client_t *client = NULL;
++    OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
++    char *fqdn = NULL;
++    uint16_t fqdn_port = 0;
++    ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
++
++    if (ogs_sbi_getaddr_from_uri(&scheme, &fqdn, &fqdn_port, &addr, &addr6,
++                (char *)uri) == false || scheme == OpenAPI_uri_scheme_NULL)
++        return NULL;
++    client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
++    if (!client)
++        client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
++    ogs_free(fqdn);
++    ogs_freeaddrinfo(addr);
++    ogs_freeaddrinfo(addr6);
++    return client;
++}
++
++/*********************************************************************
++ * Nudm_EE notifications (TS 23.540 5.1.8)
++ *********************************************************************/
++
++typedef enum {
++    SMS_EVENT_SMSF,         /* SMSF registration created or updated */
++    SMS_EVENT_IPSMGW,       /* IP-SM-GW registration created or updated */
++    SMS_EVENT_MEMORY,       /* the SMSF reported memory available */
++} sms_event_e;
++
++static int ee_notify_cb(int status, ogs_sbi_response_t *response, void *data)
++{
++    char *id = data;
++
++    if (status != OGS_OK || !response)
++        ogs_warn("[%s] SMS: EE notification not answered", id);
++    else if (response->status != OGS_SBI_HTTP_STATUS_NO_CONTENT &&
++            response->status != OGS_SBI_HTTP_STATUS_OK)
++        ogs_warn("[%s] SMS: EE notification answered %d", id,
++                response->status);
++    if (response)
++        ogs_sbi_response_free(response);
++    ogs_free(id);
++    return OGS_OK;
++}
++
++/*
++ * Does the event report this monitoring configuration? Reachability over
++ * NAS (the default) needs a registered SMSF, reachability over IP an
++ * IP-SM-GW (TS 29.503 6.4.6.3.8).
++ */
++static bool ee_matches(cJSON *config, sms_event_e event, bool smsf)
++{
++    const char *type = cJSON_GetStringValue(
++            cJSON_GetObjectItemCaseSensitive(config, "eventType"));
++    const char *cfg = cJSON_GetStringValue(
++            cJSON_GetObjectItemCaseSensitive(config, "reachabilityForSmsCfg"));
++    bool over_ip = cfg && !strcmp(cfg, CFG_OVER_IP);
++
++    if (!type)
++        return false;
++    if (event == SMS_EVENT_MEMORY)
++        return !strcmp(type, EV_MEMORY);
++    if (strcmp(type, EV_REACHABILITY) != 0)
++        return false;
++    if (event == SMS_EVENT_SMSF)
++        return !over_ip;
++    return over_ip || smsf;     /* SMS_EVENT_IPSMGW */
++}
++
++/* the MonitoringReports of this subscription for the event, or NULL */
++static cJSON *ee_reports(sms_ee_t *ee, sms_event_e event, bool smsf)
++{
++    cJSON *reports = NULL, *config = NULL, *report = NULL, *sub = NULL;
++    char *now = NULL;
++
++    cJSON_ArrayForEach(config, ee->configs) {
++        const char *type = cJSON_GetStringValue(
++                cJSON_GetObjectItemCaseSensitive(config, "eventType"));
++        const char *cfg = cJSON_GetStringValue(
++                cJSON_GetObjectItemCaseSensitive(
++                    config, "reachabilityForSmsCfg"));
++        bool over_ip = cfg && !strcmp(cfg, CFG_OVER_IP);
++
++        if (!ee_matches(config, event, smsf))
++            continue;
++
++        if (!reports) {
++            reports = cJSON_CreateArray();
++            ogs_assert(reports);
++            now = ogs_sbi_gmtime_string(ogs_time_now());
++            ogs_assert(now);
++        }
++        /* MonitoringReport (TS 29.503 6.4.6.2.4) */
++        report = cJSON_CreateObject();
++        ogs_assert(report);
++        cJSON_AddNumberToObject(report, "referenceId",
++                atoi(config->string));
++        cJSON_AddStringToObject(report, "eventType", type);
++        if (!strcmp(type, EV_REACHABILITY) && !over_ip) {
++            sub = cJSON_AddObjectToObject(report, "reachabilityForSmsReport");
++            cJSON_AddStringToObject(sub, "smsfAccessType", "3GPP_ACCESS");
++        } else if (!strcmp(type, EV_REACHABILITY)) {
++            sub = cJSON_AddObjectToObject(report, "reachabilityReport");
++            cJSON_AddStringToObject(sub, "reachability", "REACHABLE");
++        }
++        cJSON_AddStringToObject(report, "timeStamp", now);
++        cJSON_AddItemToArray(reports, report);
++    }
++    if (now)
++        ogs_free(now);
++    return reports;
++}
++
++/*
++ * Notify the subscriptions of this UE to the event. A monitoring
++ * configuration that was reported is removed, and so is a subscription
++ * without any left (TS 23.540 5.1.8).
++ */
++static void ee_notify(const char *supi, sms_event_e event)
++{
++    sms_ue_t *ue = ue_find(supi);
++    bool smsf = ue && ue->smsf;
++    sms_ee_t *ee = NULL, *next = NULL;
++    ogs_sbi_message_t message;
++    ogs_sbi_request_t *request = NULL;
++    ogs_sbi_client_t *client = NULL;
++    cJSON *reports = NULL, *config = NULL, *next_config = NULL;
++    char *json = NULL, *id = NULL;
++    bool sent = false;
++
++    ogs_list_for_each_safe(&ee_list, next, ee) {
++        if (strcmp(ee->supi, supi) != 0)
++            continue;
++        reports = ee_reports(ee, event, smsf);
++        if (!reports)
++            continue;
++        sent = false;
++        json = cJSON_PrintUnformatted(reports);
++        cJSON_Delete(reports);
++        ogs_assert(json);
++
++        client = uri_client(ee->callback);
++        memset(&message, 0, sizeof(message));
++        message.h.method = (char *)OGS_SBI_HTTP_METHOD_POST;
++        message.h.uri = ee->callback;
++        request = client ? ogs_sbi_build_request(&message) : NULL;
++        if (request) {
++            request->http.content = ogs_strdup(json);
++            ogs_assert(request->http.content);
++            request->http.content_length = strlen(json);
++            ogs_sbi_header_set(request->http.headers,
++                    OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++            id = ogs_strdup(ee->id);
++            ogs_assert(id);
++            if (ogs_sbi_send_request_to_client(
++                        client, ee_notify_cb, request, id) == true) {
++                ogs_info("[%s] SMS: EE notification %s -> %s", supi, json,
++                        ee->callback);
++                sent = true;
++            } else {
++                ogs_error("[%s] SMS: EE notification not sent to %s",
++                        supi, ee->callback);
++                ogs_free(id);
++            }
++            ogs_sbi_request_free(request);
++        } else {
++            ogs_error("[%s] SMS: no client for %s", supi, ee->callback);
++        }
++        cJSON_free(json);
++        if (!sent)
++            continue;   /* kept for the next event */
++
++        for (config = ee->configs ? ee->configs->child : NULL; config;
++                config = next_config) {
++            next_config = config->next;
++            if (ee_matches(config, event, smsf))
++                cJSON_Delete(cJSON_DetachItemViaPointer(ee->configs, config));
++        }
++        if (!ee->configs->child) {
++            ogs_info("[%s] SMS: EE subscription %s done", supi, ee->id);
++            ee_remove(ee);
++        }
++    }
++}
++
++/*********************************************************************
++ * operations, once the SUPI is known
++ *********************************************************************/
++
++static void smsf_put(sms_op_t *op, ogs_sbi_stream_t *stream)
++{
++    sms_ue_t *ue = ue_get(op->supi);
++    bool created = !ue->smsf;
++    cJSON *body = NULL;
++    char *loc = NULL;
++
++    if (ue->smsf)
++        OpenAPI_smsf_registration_free(ue->smsf);
++    ue->smsf = op->smsf;
++    op->smsf = NULL;
++    if (ue->smsf->registration_time)
++        ogs_free(ue->smsf->registration_time);
++    ue->smsf->registration_time = ogs_sbi_gmtime_string(ogs_time_now());
++    ogs_assert(ue->smsf->registration_time);
++    ue->smsf->is_ue_memory_available_ind = false;
++
++    ogs_info("[%s] SMS: SMSF %s registered (3GPP access, SBI %s)", op->supi,
++            ue->smsf->smsf_instance_id,
++            ue->smsf->is_smsf_sbi_sup_ind && ue->smsf->smsf_sbi_sup_ind ?
++                "yes" : "no");
++    if (stream) {
++        body = OpenAPI_smsf_registration_convertToJSON(ue->smsf);
++        if (created)
++            loc = location(stream, "nudm-uecm", OGS_SBI_API_V1, op->ue_id,
++                    "registrations", "smsf-3gpp-access");
++        send_json(stream, created ? OGS_SBI_HTTP_STATUS_CREATED :
++                OGS_SBI_HTTP_STATUS_OK, body, loc);
++        cJSON_Delete(body);
++        if (loc)
++            ogs_free(loc);
++    }
++    ee_notify(op->supi, SMS_EVENT_SMSF);
++}
++
++static void ipsmgw_put(sms_op_t *op, ogs_sbi_stream_t *stream)
++{
++    sms_ue_t *ue = ue_get(op->supi);
++    bool created = !ue->ipsmgw;
++    cJSON *body = NULL;
++    char *loc = NULL;
++
++    if (ue->ipsmgw)
++        OpenAPI_ip_sm_gw_registration_free(ue->ipsmgw);
++    ue->ipsmgw = op->ipsmgw;
++    op->ipsmgw = NULL;
++
++    ogs_info("[%s] SMS: IP-SM-GW %s registered", op->supi,
++            ue->ipsmgw->nf_instance_id ? ue->ipsmgw->nf_instance_id :
++            ue->ipsmgw->ipsmgw_fqdn ? ue->ipsmgw->ipsmgw_fqdn :
++            ue->ipsmgw->ipsmgw_ipv4 ? ue->ipsmgw->ipsmgw_ipv4 :
++            ue->ipsmgw->ip_sm_gw_map_address ?
++                ue->ipsmgw->ip_sm_gw_map_address : "(no address)");
++    if (stream) {
++        body = OpenAPI_ip_sm_gw_registration_convertToJSON(ue->ipsmgw);
++        if (created)
++            loc = location(stream, "nudm-uecm", OGS_SBI_API_V1, op->ue_id,
++                    "registrations", "ip-sm-gw");
++        send_json(stream, created ? OGS_SBI_HTTP_STATUS_CREATED :
++                OGS_SBI_HTTP_STATUS_OK, body, loc);
++        cJSON_Delete(body);
++        if (loc)
++            ogs_free(loc);
++    }
++    ee_notify(op->supi, SMS_EVENT_IPSMGW);
++}
++
++static void registration_get(sms_op_t *op, ogs_sbi_stream_t *stream)
++{
++    sms_ue_t *ue = ue_find(op->supi);
++    cJSON *body = NULL;
++
++    if (op->kind == OP_SMSF_GET && ue && ue->smsf)
++        body = OpenAPI_smsf_registration_convertToJSON(ue->smsf);
++    else if (op->kind == OP_IPSMGW_GET && ue && ue->ipsmgw)
++        body = OpenAPI_ip_sm_gw_registration_convertToJSON(ue->ipsmgw);
++    if (!body) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "No registration", op->ue_id, "CONTEXT_NOT_FOUND");
++        return;
++    }
++    send_json(stream, OGS_SBI_HTTP_STATUS_OK, body, NULL);
++    cJSON_Delete(body);
++}
++
++static bool ipsmgw_has_sbi(OpenAPI_ip_sm_gw_registration_t *reg)
++{
++    if (reg->nf_instance_id)
++        return true;
++    return reg->is_ip_sm_gw_sbi_sup_ind && reg->ip_sm_gw_sbi_sup_ind &&
++        (reg->ipsmgw_fqdn || reg->ipsmgw_ipv4 || reg->ipsmgw_ipv6);
++}
++
++/* IpSmGwGuidance from the IP-SM-GW, if it is valid */
++static cJSON *valid_guidance(cJSON *g)
++{
++    cJSON *min = cJSON_GetObjectItemCaseSensitive(g, "minDeliveryTime");
++    cJSON *rec = cJSON_GetObjectItemCaseSensitive(g, "recommDeliveryTime");
++
++    if (!cJSON_IsNumber(min) || !cJSON_IsNumber(rec) ||
++            min->valuedouble < 30 || min->valuedouble > 600 ||
++            rec->valuedouble < 30 || rec->valuedouble > 600)
++        return NULL;
++    return g;
++}
++
++/* the addresses of CreatedRoutingData replace the registered ones */
++static cJSON *ipsmgw_json(OpenAPI_ip_sm_gw_registration_t *reg,
++        cJSON *created)
++{
++    cJSON *json = OpenAPI_ip_sm_gw_registration_convertToJSON(reg);
++    static const char *const map[][2] = {
++        { "ipsmgwIpv4", "ipsmgwIpv4" }, { "ipsmgwIpv6", "ipsmgwIpv6" },
++        { "ipsmgwFqdn", "ipsmgwFqdn" },
++        { "ipSmGwNfInstanceId", "nfInstanceId" },
++    };
++    const char *v = NULL;
++    size_t i;
++
++    if (!json || !created)
++        return json;
++    for (i = 0; i < OGS_ARRAY_SIZE(map); i++) {
++        v = cJSON_GetStringValue(
++                cJSON_GetObjectItemCaseSensitive(created, map[i][0]));
++        if (!v || !*v)
++            continue;
++        cJSON_DeleteItemFromObjectCaseSensitive(json, map[i][1]);
++        cJSON_AddStringToObject(json, map[i][1], v);
++    }
++    return json;
++}
++
++/* RoutingInfoSmResponse (TS 29.503 6.2.6.2.29); created: the IP-SM-GW's
++ * CreatedRoutingData, if any */
++static void sri_answer(sms_op_t *op, ogs_sbi_stream_t *stream,
++        cJSON *created)
++{
++    sms_ue_t *ue = ue_find(op->supi);
++    cJSON *body = NULL, *info = NULL, *g = NULL, *guidance = NULL;
++
++    if (!ue || (!ue->smsf && !ue->ipsmgw)) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                "No SMSF or IP-SM-GW registered", op->ue_id,
++                "ABSENT_SUBSCRIBER_SM");
++        return;
++    }
++    body = cJSON_CreateObject();
++    ogs_assert(body);
++    cJSON_AddStringToObject(body, "supi", op->supi);
++    if (ue->smsf)
++        cJSON_AddItemToObject(body, "smsf3Gpp",
++                OpenAPI_smsf_registration_convertToJSON(ue->smsf));
++    if (ue->ipsmgw) {
++        info = cJSON_AddObjectToObject(body, "ipSmGw");
++        ogs_assert(info);
++        cJSON_AddItemToObject(info, "ipSmGwRegistration",
++                ipsmgw_json(ue->ipsmgw, created));
++        guidance = valid_guidance(
++                cJSON_GetObjectItemCaseSensitive(created, "ipSmGwGuidance"));
++        if (op->guidance_ind) {
++            if (guidance) {
++                cJSON_AddItemToObject(info, "ipSmGwGuidance",
++                        cJSON_Duplicate(guidance, true));
++            } else {
++                g = cJSON_AddObjectToObject(info, "ipSmGwGuidance");
++                cJSON_AddNumberToObject(g, "minDeliveryTime",
++                        GUIDANCE_MIN_DELIVERY_TIME);
++                cJSON_AddNumberToObject(g, "recommDeliveryTime",
++                        GUIDANCE_RECOMM_DELIVERY_TIME);
++            }
++        }
++    }
++    send_json(stream, OGS_SBI_HTTP_STATUS_OK, body, NULL);
++    cJSON_Delete(body);
++}
++
++static void sri(sms_op_t *op)
++{
++    ogs_sbi_stream_t *stream = NULL;
++    sms_ue_t *ue = ue_find(op->supi);
++    ogs_sbi_discovery_option_t *opt = NULL;
++    char **cached = NULL;
++
++    /* SMSF and IP-SM-GW: the IP-SM-GW learns the SMSF first */
++    if (ue && ue->smsf && ue->ipsmgw && ipsmgw_has_sbi(ue->ipsmgw)) {
++        if (!op->gpsi) {
++            ogs_warn("[%s] SMS: no GPSI, Nipsmgw_SMService_RoutingInfo "
++                    "not sent", op->supi);
++        } else {
++            if (ue->ipsmgw->nf_instance_id) {
++                /* the instance cached for the service can be another
++                 * IP-SM-GW's */
++                cached = &sms_sbi.service_name_array[
++                    OpenAPI_service_name_nipsmgw_smservice].nf_instance_id;
++                if (*cached &&
++                        strcmp(*cached, ue->ipsmgw->nf_instance_id) != 0) {
++                    ogs_free(*cached);
++                    *cached = NULL;
++                }
++                opt = ogs_sbi_discovery_option_new();
++                ogs_assert(opt);
++                ogs_sbi_discovery_option_set_target_nf_instance_id(
++                        opt, ue->ipsmgw->nf_instance_id);
++            } else {
++                char *apiroot = ipsmgw_apiroot(ue->ipsmgw);
++
++                /* ogs_sbi_discover_and_send() needs the client of a URI */
++                if (!apiroot || !uri_client(apiroot)) {
++                    if (apiroot)
++                        ogs_free(apiroot);
++                    op_error(op, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                            "Invalid IP-SM-GW address", op->ue_id, NULL);
++                    op_free(op);
++                    return;
++                }
++                ogs_free(apiroot);
++            }
++            op->ipsmgw_stage = true;
++            if (op_send(op, OpenAPI_service_name_nipsmgw_smservice, opt,
++                        build_routing_info)) {
++                ogs_info("[%s] SMS: Nipsmgw_SMService_RoutingInfo %s",
++                        op->supi, op->gpsi);
++                return;
++            }
++            ogs_error("[%s] SMS: Nipsmgw_SMService_RoutingInfo not sent",
++                    op->supi);
++            op_error(op, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                    "IP-SM-GW not reachable", op->ue_id, NULL);
++            op_free(op);
++            return;
++        }
++    }
++
++    stream = op_stream(op);
++    if (stream)
++        sri_answer(op, stream, NULL);
++    op_free(op);
++}
++
++static void ee_create(sms_op_t *op, ogs_sbi_stream_t *stream)
++{
++    sms_ee_t *ee = NULL;
++    ogs_uuid_t uuid;
++    char id[OGS_UUID_FORMATTED_LENGTH + 1];
++    cJSON *body = NULL;
++    char *loc = NULL;
++
++    if ((int)ogs_list_count(&ee_list) >= ogs_global_conf()->max.ue * 4) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "Too many EE subscriptions", op->ue_id,
++                "INSUFFICIENT_RESOURCES");
++        return;
++    }
++    ogs_uuid_get(&uuid);
++    ogs_uuid_format(id, &uuid);
++
++    ee = ogs_calloc(1, sizeof(*ee));
++    ogs_assert(ee);
++    ee->id = ogs_strdup(id);
++    ogs_assert(ee->id);
++    ee->supi = ogs_strdup(op->supi);
++    ogs_assert(ee->supi);
++    ee->callback = ogs_strdup(cJSON_GetStringValue(
++            cJSON_GetObjectItemCaseSensitive(op->ee, "callbackReference")));
++    ogs_assert(ee->callback);
++    ee->configs = op->ee_configs;
++    op->ee_configs = NULL;
++    ogs_list_add(&ee_list, ee);
++    ogs_info("[%s] SMS: EE subscription %s -> %s", op->supi, ee->id,
++            ee->callback);
++
++    /* CreatedEeSubscription (TS 29.503 6.4.6.2.9) */
++    body = cJSON_CreateObject();
++    ogs_assert(body);
++    cJSON_AddItemToObject(body, "eeSubscription", op->ee);
++    op->ee = NULL;
++    if (op->ee_failed) {
++        cJSON_AddItemToObject(body, "failedMonitoringConfigs", op->ee_failed);
++        op->ee_failed = NULL;
++    }
++    loc = location(stream, "nudm-ee", OGS_SBI_API_V1, op->ue_id,
++            "ee-subscriptions", ee->id);
++    send_json(stream, OGS_SBI_HTTP_STATUS_CREATED, body, loc);
++    cJSON_Delete(body);
++    ogs_free(loc);
++}
++
++static void op_run(sms_op_t *op)
++{
++    ogs_sbi_stream_t *stream = NULL;
++    cJSON *body = NULL;
++
++    if (op->kind == OP_SRI) {
++        sri(op);                /* frees op */
++        return;
++    }
++
++    stream = op_stream(op);
++    switch (op->kind) {
++    case OP_SMSF_PUT:
++        smsf_put(op, stream);   /* also without stream: it was accepted */
++        break;
++    case OP_IPSMGW_PUT:
++        ipsmgw_put(op, stream);
++        break;
++    case OP_SMSF_GET:
++    case OP_IPSMGW_GET:
++        if (stream)
++            registration_get(op, stream);
++        break;
++    case OP_SMS_DATA:
++        /* no SMS fields in the subscriber data: SMS is subscribed */
++        if (!stream)
++            break;
++        body = cJSON_CreateObject();
++        ogs_assert(body);
++        cJSON_AddBoolToObject(body, "smsSubscribed", true);
++        send_json(stream, OGS_SBI_HTTP_STATUS_OK, body, NULL);
++        cJSON_Delete(body);
++        break;
++    case OP_SMS_MNG_DATA:
++        if (!stream)
++            break;
++        body = cJSON_CreateObject();
++        ogs_assert(body);
++        cJSON_AddBoolToObject(body, "mtSmsSubscribed", true);
++        cJSON_AddBoolToObject(body, "mtSmsBarringAll", false);
++        cJSON_AddBoolToObject(body, "mtSmsBarringRoaming", false);
++        cJSON_AddBoolToObject(body, "moSmsSubscribed", true);
++        cJSON_AddBoolToObject(body, "moSmsBarringAll", false);
++        cJSON_AddBoolToObject(body, "moSmsBarringRoaming", false);
++        send_json(stream, OGS_SBI_HTTP_STATUS_OK, body, NULL);
++        cJSON_Delete(body);
++        break;
++    case OP_EE_POST:
++        if (stream)
++            ee_create(op, stream);
++        break;
++    case OP_RSDS:
++        if (stream)
++            send_json(stream, OGS_SBI_HTTP_STATUS_NO_CONTENT, NULL, NULL);
++        break;
++    default:
++        ogs_assert_if_reached();
++    }
++    op_free(op);
++}
++
++/*********************************************************************
++ * answers of the UDR and the IP-SM-GW
++ *********************************************************************/
++
++bool udm_sms_is_response(ogs_sbi_response_t *response)
++{
++    char *q = NULL;
++    size_t n;
++
++    if (!response || !response->h.uri)
++        return false;
++    if (strstr(response->h.uri, "/" IPSMGW_SERVICE "/"))
++        return true;
++    q = strchr(response->h.uri, '?');
++    n = q ? (size_t)(q - response->h.uri) : strlen(response->h.uri);
++    return strstr(response->h.uri, "/nudr-dr/") &&
++        n > strlen("/" RESOURCE_IDENTITY_DATA) &&
++        memcmp(response->h.uri + n - strlen("/" RESOURCE_IDENTITY_DATA),
++                "/" RESOURCE_IDENTITY_DATA,
++                strlen("/" RESOURCE_IDENTITY_DATA)) == 0;
++}
++
++bool udm_sms_is_xact(ogs_sbi_xact_t *xact)
++{
++    return xact && xact->sbi_object == &sms_sbi;
++}
++
++/* take the operation from the xact and remove the xact */
++static sms_op_t *op_detach(ogs_sbi_xact_t *xact)
++{
++    sms_op_t *op = xact->user_data;
++
++    xact->user_data = NULL;
++    ogs_sbi_xact_remove(xact);
++    return op;
++}
++
++static void identity_answer(sms_op_t *op, ogs_sbi_response_t *response)
++{
++    cJSON *root = NULL, *list = NULL, *item = NULL;
++    const char *supi = NULL, *cause = NULL;
++
++    if (response->http.content)
++        root = cJSON_Parse(response->http.content);
++
++    /* the UDR's 404 USER_NOT_FOUND, not an SCP's 404 */
++    if (response->status == OGS_SBI_HTTP_STATUS_NOT_FOUND &&
++            (cause = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
++                    root, "cause"))) && !strcmp(cause, "USER_NOT_FOUND")) {
++        cJSON_Delete(root);
++        op_error(op, OGS_SBI_HTTP_STATUS_NOT_FOUND, "User not found",
++                op->ue_id, "USER_NOT_FOUND");
++        op_free(op);
++        return;
++    }
++
++    /* IdentityData: the SUPI (in supiList for a GPSI request), and a GPSI
++     * for the IP-SM-GW */
++    list = cJSON_GetObjectItemCaseSensitive(root, "supiList");
++    if (response->status != OGS_SBI_HTTP_STATUS_OK)
++        supi = NULL;
++    else if (supi_is_valid(op->ue_id))
++        supi = op->ue_id;
++    else
++        supi = cJSON_GetStringValue(cJSON_GetArrayItem(list, 0));
++    if (!supi || supi_is_valid(supi) == false) {
++        ogs_error("[%s] SMS: UDR answered %d without a SUPI", op->ue_id,
++                response->status);
++        cJSON_Delete(root);
++        op_error(op, response->status == OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT ||
++                response->status == OGS_SBI_HTTP_STATUS_SERVICE_UNAVAILABLE ?
++                    response->status :
++                    OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                "No identity data from the UDR", op->ue_id, NULL);
++        op_free(op);
++        return;
++    }
++    op->supi = ogs_strdup(supi);
++    ogs_assert(op->supi);
++    if (!strncmp(op->ue_id, "msisdn-", 7)) {
++        op->gpsi = ogs_strdup(op->ue_id);
++        ogs_assert(op->gpsi);
++    } else {
++        cJSON_ArrayForEach(item,
++                cJSON_GetObjectItemCaseSensitive(root, "gpsiList")) {
++            const char *gpsi = cJSON_GetStringValue(item);
++
++            if (gpsi && !strncmp(gpsi, "msisdn-", 7)) {
++                op->gpsi = ogs_strdup(gpsi);
++                ogs_assert(op->gpsi);
++                break;
++            }
++        }
++    }
++    cJSON_Delete(root);
++    op_run(op);
++}
++
++/* Nipsmgw_SMService_RoutingInfo answered */
++static void routing_info_answer(sms_op_t *op, ogs_sbi_response_t *response)
++{
++    ogs_sbi_stream_t *stream = NULL;
++    cJSON *root = NULL;
++    const char *cause = NULL;
++    int status = response->status;
++    char detail[80];
++
++    if (response->http.content)
++        root = cJSON_Parse(response->http.content);
++    stream = op_stream(op);
++    if (status == OGS_SBI_HTTP_STATUS_OK ||
++            status == OGS_SBI_HTTP_STATUS_CREATED ||
++            status == OGS_SBI_HTTP_STATUS_NO_CONTENT) {
++        ogs_info("[%s] SMS: IP-SM-GW answered RoutingInfo %d", op->supi,
++                status);
++        if (stream)
++            sri_answer(op, stream, root);
++    } else {
++        /* TS 23.540 5.1.6 step 6: an error to the SMS-GMSC */
++        cause = cJSON_GetStringValue(
++                cJSON_GetObjectItemCaseSensitive(root, "cause"));
++        ogs_warn("[%s] SMS: IP-SM-GW answered RoutingInfo %d %s", op->supi,
++                status, cause ? cause : "");
++        ogs_snprintf(detail, sizeof(detail),
++                "Nipsmgw_SMService_RoutingInfo answered %d", status);
++        if (stream)
++            send_error(stream, status >= 400 && status < 600 ? status :
++                    OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
++                    "IP-SM-GW error", detail, cause);
++    }
++    cJSON_Delete(root);
++    op_free(op);
++}
++
++void udm_sms_handle_response(ogs_sbi_response_t *response,
++        ogs_pool_id_t xact_id)
++{
++    ogs_sbi_xact_t *xact = NULL;
++    sms_op_t *op = NULL;
++
++    ogs_assert(response);
++    xact = ogs_sbi_xact_find_by_id(xact_id);
++    if (!xact) {
++        /* CLIENT_WAIT expired first */
++        ogs_error("SMS: SBI transaction has already been removed [%d]",
++                xact_id);
++        return;
++    }
++    if (!udm_sms_is_xact(xact)) {
++        ogs_error("SMS: response for another transaction [%s]",
++                response->h.uri);
++        return;
++    }
++    op = op_detach(xact);
++    if (!op)
++        return;
++    if (op->ipsmgw_stage)
++        routing_info_answer(op, response);
++    else
++        identity_answer(op, response);
++}
++
++void udm_sms_handle_timeout(ogs_sbi_xact_t *xact)
++{
++    sms_op_t *op = op_detach(xact);
++
++    if (!op)
++        return;
++    ogs_error("[%s] SMS: no answer from the %s", op->ue_id,
++            op->ipsmgw_stage ? "IP-SM-GW" : "UDR");
++    op_error(op, OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT,
++            op->ipsmgw_stage ? "No answer from the IP-SM-GW" :
++                "No answer from the UDR", op->ue_id, NULL);
++    op_free(op);
++}
++
++/*********************************************************************
++ * requests
++ *********************************************************************/
++
++#define MAX_COMPONENTS 6
++
++typedef struct sms_path_s {
++    char buf[OGS_HUGE_LEN];
++    char *c[MAX_COMPONENTS];
++    int n;                      /* MAX_COMPONENTS + 1: too many */
++} sms_path_t;
++
++static void path_split(sms_path_t *p, const char *uri)
++{
++    char *s = NULL, *save = NULL;
++
++    memset(p, 0, sizeof(*p));
++    if (!uri || strlen(uri) >= sizeof(p->buf)) {
++        p->n = MAX_COMPONENTS + 1;
++        return;
++    }
++    strcpy(p->buf, uri);
++    for (s = strtok_r(p->buf, "/", &save); s; s = strtok_r(NULL, "/", &save)) {
++        if (p->n == MAX_COMPONENTS) {
++            p->n++;
++            return;
++        }
++        p->c[p->n++] = s;
++    }
++}
++
++static bool is(const char *a, const char *b)
++{
++    return a && !strcmp(a, b);
++}
++
++bool udm_sms_is_request(ogs_sbi_request_t *request)
++{
++    sms_path_t p;
++
++    if (!udm_self()->sms_sbi || !request || !request->h.uri)
++        return false;
++    path_split(&p, request->h.uri);
++    if (p.n > MAX_COMPONENTS)
++        return false;
++    if (is(p.c[0], "nudm-uecm") && is(p.c[1], OGS_SBI_API_V1) && p.n == 5 &&
++            is(p.c[3], "registrations") &&
++            (is(p.c[4], "smsf-3gpp-access") || is(p.c[4], "ip-sm-gw") ||
++             is(p.c[4], "send-routing-info-sm")))
++        return true;
++    if (is(p.c[0], "nudm-sdm") && is(p.c[1], OGS_SBI_API_V2) && p.n == 4 &&
++            (is(p.c[3], "sms-data") || is(p.c[3], "sms-mng-data")))
++        return true;
++    if (is(p.c[0], "nudm-ee") && is(p.c[1], OGS_SBI_API_V1))
++        return true;
++    if (is(p.c[0], "nudm-rsds") && is(p.c[1], OGS_SBI_API_V1))
++        return true;
++    return false;
++}
++
++typedef enum { ID_INVALID, ID_SUPI, ID_GPSI } id_type_e;
++
++static id_type_e id_type(const char *id)
++{
++    const char *v = NULL;
++
++    if (!strncmp(id, "msisdn-", 7)) {
++        v = id + 7;
++        if (strlen(v) < 5 || strlen(v) > 15)
++            return ID_INVALID;
++        for (; *v; v++)
++            if (*v < '0' || *v > '9')
++                return ID_INVALID;
++        return ID_GPSI;
++    }
++    if (!strncmp(id, "extid-", 6))
++        return ID_GPSI;
++    return supi_is_valid(id) ? ID_SUPI : ID_INVALID;
++}
++
++static sms_op_t *op_new(sms_op_e kind, ogs_sbi_stream_t *stream,
++        const char *ue_id)
++{
++    sms_op_t *op = ogs_calloc(1, sizeof(*op));
++
++    ogs_assert(op);
++    op->kind = kind;
++    op->stream_id = ogs_sbi_id_from_stream(stream);
++    op->ue_id = ogs_strdup(ue_id);
++    ogs_assert(op->ue_id);
++    return op;
++}
++
++static cJSON *parse_body(ogs_sbi_request_t *request)
++{
++    cJSON *root = NULL;
++
++    if (request->http.content && request->http.content_length)
++        root = cJSON_Parse(request->http.content);
++    if (!cJSON_IsObject(root)) {
++        cJSON_Delete(root);
++        return NULL;
++    }
++    return root;
++}
++
++static void method_not_allowed(ogs_sbi_stream_t *stream,
++        ogs_sbi_request_t *request)
++{
++    send_error(stream, OGS_SBI_HTTP_STATUS_METHOD_NOT_ALLOWED,
++            "Method not allowed", request->h.method, NULL);
++}
++
++/* DELETE ...smsf-3gpp-access (optional smsf-set-id) and ...ip-sm-gw */
++static void registration_delete(ogs_sbi_stream_t *stream,
++        ogs_sbi_request_t *request, const char *supi, bool smsf)
++{
++    sms_ue_t *ue = ue_find(supi);
++    char *set_id = ogs_sbi_header_get(request->http.params, "smsf-set-id");
++
++    if (!ue || (smsf ? !ue->smsf : !ue->ipsmgw)) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND, "No registration",
++                supi, "CONTEXT_NOT_FOUND");
++        return;
++    }
++    if (smsf && set_id && ue->smsf->smsf_set_id &&
++            strcmp(set_id, ue->smsf->smsf_set_id) != 0) {
++        send_error(stream, HTTP_STATUS_UNPROCESSABLE_ENTITY,
++                "Another SMSF set is registered", set_id,
++                "UNPROCESSABLE_REQUEST");
++        return;
++    }
++    if (smsf) {
++        ogs_info("[%s] SMS: SMSF %s deregistered", supi,
++                ue->smsf->smsf_instance_id);
++        OpenAPI_smsf_registration_free(ue->smsf);
++        ue->smsf = NULL;
++    } else {
++        ogs_info("[%s] SMS: IP-SM-GW deregistered", supi);
++        OpenAPI_ip_sm_gw_registration_free(ue->ipsmgw);
++        ue->ipsmgw = NULL;
++    }
++    ue_check(ue);
++    send_json(stream, OGS_SBI_HTTP_STATUS_NO_CONTENT, NULL, NULL);
++}
++
++/* PATCH ...smsf-3gpp-access SmsfRegistrationModification */
++static void smsf_patch(ogs_sbi_stream_t *stream, ogs_sbi_request_t *request,
++        const char *supi)
++{
++    sms_ue_t *ue = ue_find(supi);
++    cJSON *root = parse_body(request);
++    OpenAPI_smsf_registration_modification_t *mod = NULL;
++    bool memory = false;
++
++    mod = root ?
++        OpenAPI_smsf_registration_modification_parseFromJSON(root) : NULL;
++    cJSON_Delete(root);
++    if (!mod) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "Invalid SmsfRegistrationModification", supi,
++                "INVALID_MSG_FORMAT");
++        return;
++    }
++    if (!ue || !ue->smsf) {
++        OpenAPI_smsf_registration_modification_free(mod);
++        send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND, "No registration",
++                supi, "CONTEXT_NOT_FOUND");
++        return;
++    }
++    /* the registered SMSF, or one of its SMSF set */
++    if (mod->smsf_set_id ?
++            (!ue->smsf->smsf_set_id ||
++             strcmp(mod->smsf_set_id, ue->smsf->smsf_set_id) != 0) :
++            strcmp(mod->smsf_instance_id, ue->smsf->smsf_instance_id) != 0) {
++        OpenAPI_smsf_registration_modification_free(mod);
++        send_error(stream, HTTP_STATUS_UNPROCESSABLE_ENTITY,
++                "Not the registered SMSF", supi, "UNPROCESSABLE_REQUEST");
++        return;
++    }
++    memory = mod->is_ue_memory_available_ind && mod->ue_memory_available_ind;
++    OpenAPI_smsf_registration_modification_free(mod);
++
++    send_json(stream, OGS_SBI_HTTP_STATUS_NO_CONTENT, NULL, NULL);
++    if (memory) {
++        ogs_info("[%s] SMS: UE memory available", supi);
++        ee_notify(supi, SMS_EVENT_MEMORY);
++    }
++}
++
++/* Nudm_UECM .../registrations/{smsf-3gpp-access|ip-sm-gw|send-routing-...} */
++static void uecm(ogs_sbi_stream_t *stream, ogs_sbi_request_t *request,
++        const char *ue_id, const char *resource)
++{
++    id_type_e type = id_type(ue_id);
++    const char *method = request->h.method;
++    sms_op_t *op = NULL;
++    cJSON *root = NULL;
++
++    if (type == ID_INVALID) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST, "Invalid ueId",
++                ue_id, "MANDATORY_IE_INCORRECT");
++        return;
++    }
++
++    if (is(resource, "send-routing-info-sm")) {
++        if (!is(method, OGS_SBI_HTTP_METHOD_POST)) {
++            method_not_allowed(stream, request);
++            return;
++        }
++        /* RoutingInfoSmRequest, possibly {} */
++        root = request->http.content_length ? parse_body(request) :
++            cJSON_CreateObject();
++        if (!root) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "Invalid RoutingInfoSmRequest", ue_id,
++                    "INVALID_MSG_FORMAT");
++            return;
++        }
++        op = op_new(OP_SRI, stream, ue_id);
++        op->guidance_ind = cJSON_IsTrue(
++                cJSON_GetObjectItemCaseSensitive(root, "ipSmGwInd"));
++        cJSON_Delete(root);
++        op_lookup(op);
++        return;
++    }
++
++    if (is(method, OGS_SBI_HTTP_METHOD_GET)) {
++        op = op_new(is(resource, "ip-sm-gw") ? OP_IPSMGW_GET : OP_SMSF_GET,
++                stream, ue_id);
++        if (type == ID_GPSI) {
++            op_lookup(op);
++        } else {
++            op->supi = ogs_strdup(ue_id);
++            ogs_assert(op->supi);
++            op_run(op);
++        }
++        return;
++    }
++
++    /* PUT, DELETE and PATCH address the UE with its SUPI */
++    if (type != ID_SUPI) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "ueId is not a SUPI", ue_id, "MANDATORY_IE_INCORRECT");
++        return;
++    }
++
++    if (is(method, OGS_SBI_HTTP_METHOD_DELETE)) {
++        registration_delete(stream, request, ue_id,
++                is(resource, "smsf-3gpp-access"));
++        return;
++    }
++    if (is(method, OGS_SBI_HTTP_METHOD_PATCH) &&
++            is(resource, "smsf-3gpp-access")) {
++        smsf_patch(stream, request, ue_id);
++        return;
++    }
++    if (!is(method, OGS_SBI_HTTP_METHOD_PUT)) {
++        method_not_allowed(stream, request);
++        return;
++    }
++
++    root = parse_body(request);
++    if (is(resource, "smsf-3gpp-access")) {
++        OpenAPI_smsf_registration_t *reg = root ?
++            OpenAPI_smsf_registration_parseFromJSON(root) : NULL;
++
++        cJSON_Delete(root);
++        if (!reg) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "Invalid SmsfRegistration", ue_id, "INVALID_MSG_FORMAT");
++            return;
++        }
++        op = op_new(OP_SMSF_PUT, stream, ue_id);
++        op->smsf = reg;
++    } else {
++        OpenAPI_ip_sm_gw_registration_t *reg = root ?
++            OpenAPI_ip_sm_gw_registration_parseFromJSON(root) : NULL;
++
++        cJSON_Delete(root);
++        if (!reg) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "Invalid IpSmGwRegistration", ue_id,
++                    "INVALID_MSG_FORMAT");
++            return;
++        }
++        /* at least one address (TS 29.503 6.2.6.2.20 NOTE 1) */
++        if (!reg->ip_sm_gw_map_address && !reg->ip_sm_gw_diameter_address &&
++                !reg->ipsmgw_ipv4 && !reg->ipsmgw_ipv6 && !reg->ipsmgw_fqdn) {
++            OpenAPI_ip_sm_gw_registration_free(reg);
++            send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "No IP-SM-GW address", ue_id, "MANDATORY_IE_MISSING");
++            return;
++        }
++        if (reg->is_unri_indicator) {
++            /* only on Nudr (NOTE 2) */
++            reg->is_unri_indicator = false;
++            reg->unri_indicator = 0;
++        }
++        op = op_new(OP_IPSMGW_PUT, stream, ue_id);
++        op->ipsmgw = reg;
++    }
++    op_lookup(op);              /* is the subscriber known? */
++}
++
++static bool is_integer(const char *s)
++{
++    char *end = NULL;
++
++    if (!s || !*s)
++        return false;
++    (void)strtol(s, &end, 10);
++    return *end == 0;
++}
++
++static bool is_sms_event(const char *type)
++{
++    return type && (!strcmp(type, EV_REACHABILITY) || !strcmp(type, EV_MEMORY));
++}
++
++/* POST {ueIdentity}/ee-subscriptions EeSubscription */
++static void ee_post(ogs_sbi_stream_t *stream, ogs_sbi_request_t *request,
++        const char *ue_id)
++{
++    cJSON *root = NULL, *configs = NULL, *config = NULL, *failed = NULL;
++    cJSON *sms = NULL, *item = NULL;
++    const char *callback = NULL, *type = NULL, *cfg = NULL;
++    OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
++    char *fqdn = NULL;
++    uint16_t port = 0;
++    ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
++    sms_op_t *op = NULL;
++
++    if (!strcmp(ue_id, "anyUE") || !strncmp(ue_id, "extgroupid-", 11)) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_FORBIDDEN,
++                "Only single-UE subscriptions are supported", ue_id,
++                "MONITORING_NOT_ALLOWED");
++        return;
++    }
++    if (id_type(ue_id) == ID_INVALID) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "Invalid ueIdentity", ue_id, "MANDATORY_IE_INCORRECT");
++        return;
++    }
++
++    root = parse_body(request);
++    callback = cJSON_GetStringValue(
++            cJSON_GetObjectItemCaseSensitive(root, "callbackReference"));
++    configs = cJSON_GetObjectItemCaseSensitive(root,
++            "monitoringConfigurations");
++    if (!callback || !cJSON_IsObject(configs) || !configs->child ||
++            ogs_sbi_getaddr_from_uri(&scheme, &fqdn, &port, &addr, &addr6,
++                (char *)callback) == false ||
++            scheme == OpenAPI_uri_scheme_NULL) {
++        cJSON_Delete(root);
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "Invalid EeSubscription", ue_id, "INVALID_MSG_FORMAT");
++        return;
++    }
++    ogs_free(fqdn);
++    ogs_freeaddrinfo(addr);
++    ogs_freeaddrinfo(addr6);
++
++    sms = cJSON_CreateObject();
++    ogs_assert(sms);
++    cJSON_ArrayForEach(config, configs) {
++        type = cJSON_GetStringValue(
++                cJSON_GetObjectItemCaseSensitive(config, "eventType"));
++        cfg = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
++                    config, "reachabilityForSmsCfg"));
++        /* the key is the referenceId, an integer */
++        if (!type || !is_integer(config->string) ||
++                (cJSON_GetObjectItemCaseSensitive(
++                    config, "reachabilityForSmsCfg") &&
++                 (!cfg || (strcmp(cfg, CFG_OVER_NAS) &&
++                           strcmp(cfg, CFG_OVER_IP))))) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "Invalid MonitoringConfiguration", config->string,
++                    "INVALID_MSG_FORMAT");
++            cJSON_Delete(sms);
++            cJSON_Delete(failed);
++            cJSON_Delete(root);
++            return;
++        }
++        if (is_sms_event(type)) {
++            cJSON_AddItemToObject(sms, config->string,
++                    cJSON_Duplicate(config, true));
++            continue;
++        }
++        /* FailedMonitoringConfiguration (TS 29.503 6.4.6.2.17) */
++        if (!failed) {
++            failed = cJSON_CreateObject();
++            ogs_assert(failed);
++        }
++        item = cJSON_AddObjectToObject(failed, config->string);
++        cJSON_AddStringToObject(item, "eventType", type);
++        cJSON_AddStringToObject(item, "failedCause",
++                "UNSUPPORTED_MONITORING_EVENT_TYPE");
++    }
++    if (!sms->child) {
++        cJSON_Delete(sms);
++        cJSON_Delete(failed);
++        cJSON_Delete(root);
++        send_error(stream, OGS_SBI_HTTP_STATUS_NOT_IMPLEMENTED,
++                "Only the SMS event types are supported", ue_id,
++                "UNSUPPORTED_MONITORING_EVENT_TYPE");
++        return;
++    }
++
++    op = op_new(OP_EE_POST, stream, ue_id);
++    op->ee = root;
++    op->ee_configs = sms;
++    op->ee_failed = failed;
++    op_lookup(op);
++}
++
++/* Nudm_EE: POST {ueIdentity}/ee-subscriptions,
++ *          DELETE {ueIdentity}/ee-subscriptions/{subscriptionId} */
++static void ee_request(ogs_sbi_stream_t *stream,
++        ogs_sbi_request_t *request, sms_path_t *p)
++{
++    sms_ee_t *ee = NULL;
++
++    if (p->n == 4 && is(p->c[3], "ee-subscriptions")) {
++        if (!is(request->h.method, OGS_SBI_HTTP_METHOD_POST)) {
++            method_not_allowed(stream, request);
++            return;
++        }
++        ee_post(stream, request, p->c[2]);
++        return;
++    }
++    if (p->n == 5 && is(p->c[3], "ee-subscriptions")) {
++        if (is(request->h.method, OGS_SBI_HTTP_METHOD_PATCH)) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_NOT_IMPLEMENTED,
++                    "Modification is not supported", p->c[4], NULL);
++            return;
++        }
++        if (!is(request->h.method, OGS_SBI_HTTP_METHOD_DELETE)) {
++            method_not_allowed(stream, request);
++            return;
++        }
++        ogs_list_for_each(&ee_list, ee)
++            if (!strcmp(ee->id, p->c[4]))
++                break;
++        if (!ee) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND,
++                    "Subscription not found", p->c[4],
++                    "SUBSCRIPTION_NOT_FOUND");
++            return;
++        }
++        ogs_info("[%s] SMS: EE subscription %s deleted", ee->supi, ee->id);
++        ee_remove(ee);
++        send_json(stream, OGS_SBI_HTTP_STATUS_NO_CONTENT, NULL, NULL);
++        return;
++    }
++    send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND, "Not found",
++            request->h.uri, NULL);
++}
++
++/* Nudm_RSDS: POST {ueIdentity}/sm-delivery-status SmDeliveryStatus */
++static void rsds(ogs_sbi_stream_t *stream, ogs_sbi_request_t *request,
++        sms_path_t *p)
++{
++    cJSON *root = NULL;
++    const char *gpsi = NULL, *report = NULL;
++    sms_op_t *op = NULL;
++
++    if (p->n != 4 || !is(p->c[3], "sm-delivery-status")) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_NOT_FOUND, "Not found",
++                request->h.uri, NULL);
++        return;
++    }
++    if (!is(request->h.method, OGS_SBI_HTTP_METHOD_POST)) {
++        method_not_allowed(stream, request);
++        return;
++    }
++    if (id_type(p->c[2]) == ID_INVALID) {
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "Invalid ueIdentity", p->c[2], "MANDATORY_IE_INCORRECT");
++        return;
++    }
++    root = parse_body(request);
++    gpsi = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "gpsi"));
++    report = cJSON_GetStringValue(
++            cJSON_GetObjectItemCaseSensitive(root, "smStatusReport"));
++    if (!gpsi || !report) {
++        cJSON_Delete(root);
++        send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                "Invalid SmDeliveryStatus", p->c[2], "INVALID_MSG_FORMAT");
++        return;
++    }
++    /* the UDM keeps no message waiting data: logged only */
++    ogs_info("[%s] SMS: SM delivery status %s", gpsi, report);
++    cJSON_Delete(root);
++
++    op = op_new(OP_RSDS, stream, p->c[2]);
++    op_lookup(op);
++}
++
++void udm_sms_handle_request(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request)
++{
++    sms_path_t p;
++    sms_op_t *op = NULL;
++
++    ogs_assert(stream);
++    ogs_assert(request);
++    path_split(&p, request->h.uri);
++
++    if (is(p.c[0], "nudm-uecm")) {
++        uecm(stream, request, p.c[2], p.c[4]);
++    } else if (is(p.c[0], "nudm-sdm")) {
++        if (!is(request->h.method, OGS_SBI_HTTP_METHOD_GET)) {
++            method_not_allowed(stream, request);
++            return;
++        }
++        if (id_type(p.c[2]) != ID_SUPI) {
++            send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
++                    "Invalid SUPI", p.c[2], "MANDATORY_IE_INCORRECT");
++            return;
++        }
++        op = op_new(is(p.c[3], "sms-data") ? OP_SMS_DATA : OP_SMS_MNG_DATA,
++                stream, p.c[2]);
++        op_lookup(op);
++    } else if (is(p.c[0], "nudm-ee")) {
++        ee_request(stream, request, &p);
++    } else {
++        rsds(stream, request, &p);
++    }
++}
+diff --git a/src/udm/udm-sms.h b/src/udm/udm-sms.h
+new file mode 100644
+index 000000000..906b3f1da
+--- /dev/null
++++ b/src/udm/udm-sms.h
+@@ -0,0 +1,37 @@
++/*
++ * SBI-based SMS (TS 23.540), UDM side
++ *
++ * This file is part of a patch to Open5GS and is licensed, like Open5GS,
++ * under the GNU Affero General Public License v3.0 or later.
++ */
++
++#ifndef UDM_SMS_H
++#define UDM_SMS_H
++
++#include "context.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* udm.sms_sbi on: the SMSF and IP-SM-GW registrations, send-routing-info-sm,
++ * sms-data, sms-mng-data, Nudm_EE for the SMS events and Nudm_RSDS are
++ * handled here, not by lib/sbi. Off: false for every request. */
++bool udm_sms_is_request(ogs_sbi_request_t *request);
++void udm_sms_handle_request(
++        ogs_sbi_stream_t *stream, ogs_sbi_request_t *request);
++
++/* answers of the UDR (identity-data) and of the IP-SM-GW */
++bool udm_sms_is_response(ogs_sbi_response_t *response);
++void udm_sms_handle_response(ogs_sbi_response_t *response,
++        ogs_pool_id_t xact_id);
++bool udm_sms_is_xact(ogs_sbi_xact_t *xact);
++void udm_sms_handle_timeout(ogs_sbi_xact_t *xact);
++
++void udm_sms_final(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* UDM_SMS_H */
+diff --git a/src/udr/nudr-handler.c b/src/udr/nudr-handler.c
+index 1f1954a05..39a42ed3b 100644
+--- a/src/udr/nudr-handler.c
++++ b/src/udr/nudr-handler.c
+@@ -290,6 +290,110 @@ bool udr_nudr_dr_handle_subscription_authentication(
+     return false;
+ }
+ 
++/*
++ * GET .../subscription-data/{ueId}/identity-data (TS 29.505 5.2.23):
++ * the SUPI and the GPSIs (MSISDNs) of the subscriber with this SUPI
++ * (imsi-) or GPSI (msisdn-).
++ */
++bool udr_nudr_dr_handle_subscription_identity(
++        ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg)
++{
++    char *ue_id = NULL, *type = NULL, *value = NULL;
++    bool found = false;
++    int i;
++    ogs_msisdn_data_t msisdn_data;
++    ogs_sbi_response_t *response = NULL;
++    cJSON *root = NULL, *list = NULL;
++    char *json = NULL, *id = NULL;
++
++    ogs_assert(stream);
++    ogs_assert(recvmsg);
++
++    if (strcmp(recvmsg->h.method, OGS_SBI_HTTP_METHOD_GET) != 0) {
++        ogs_error("Invalid HTTP method [%s]", recvmsg->h.method);
++        ogs_assert(true ==
++            ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_METHOD_NOT_ALLOWED, recvmsg,
++                "Invalid HTTP method", recvmsg->h.method, NULL));
++        return false;
++    }
++
++    ue_id = recvmsg->h.resource.component[1];
++    if (!ue_id || ogs_id_get_type_value(ue_id, &type, &value) == false) {
++        ogs_error("Invalid ueId [%s]", ue_id ? ue_id : "(null)");
++        ogs_assert(true ==
++            ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_BAD_REQUEST, recvmsg,
++                "Invalid ueId", ue_id, NULL));
++        return false;
++    }
++
++    memset(&msisdn_data, 0, sizeof(msisdn_data));
++    if (!strcmp(type, OGS_ID_SUPI_TYPE_IMSI) &&
++            ogs_imsi_bcd_is_valid(value)) {
++        /* the query matches the IMSI or an MSISDN: check that it is the
++         * IMSI (v2.8.0 has no query by IMSI only) */
++        if (ogs_dbi_msisdn_data(value, &msisdn_data) == OGS_OK)
++            found = !strcmp(msisdn_data.imsi.bcd, value);
++    } else if (!strcmp(type, OGS_ID_GPSI_TYPE_MSISDN) &&
++            ogs_bcd_string_is_valid(value, OGS_MAX_MSISDN_BCD_LEN)) {
++        /* the query matches the IMSI or an MSISDN: check that it is an
++         * MSISDN */
++        if (ogs_dbi_msisdn_data(value, &msisdn_data) == OGS_OK) {
++            for (i = 0; i < msisdn_data.num_of_msisdn; i++)
++                if (!strcmp(msisdn_data.msisdn[i].bcd, value))
++                    found = true;
++        }
++    }
++    ogs_free(type);
++    ogs_free(value);
++
++    if (!found) {
++        ogs_assert(true ==
++            ogs_sbi_server_send_error(stream,
++                OGS_SBI_HTTP_STATUS_NOT_FOUND, recvmsg,
++                "User not found", ue_id, "USER_NOT_FOUND"));
++        return false;
++    }
++
++    /* IdentityData (TS 29.505 5.4.2.7) */
++    root = cJSON_CreateObject();
++    ogs_assert(root);
++    list = cJSON_AddArrayToObject(root, "supiList");
++    ogs_assert(list);
++    id = ogs_msprintf("%s-%s", OGS_ID_SUPI_TYPE_IMSI, msisdn_data.imsi.bcd);
++    ogs_assert(id);
++    cJSON_AddItemToArray(list, cJSON_CreateString(id));
++    ogs_free(id);
++    if (msisdn_data.num_of_msisdn) {
++        list = cJSON_AddArrayToObject(root, "gpsiList");
++        ogs_assert(list);
++        for (i = 0; i < msisdn_data.num_of_msisdn; i++) {
++            id = ogs_msprintf("%s-%s", OGS_ID_GPSI_TYPE_MSISDN,
++                    msisdn_data.msisdn[i].bcd);
++            ogs_assert(id);
++            cJSON_AddItemToArray(list, cJSON_CreateString(id));
++            ogs_free(id);
++        }
++    }
++    json = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++    ogs_assert(json);
++
++    response = ogs_sbi_response_new();
++    ogs_assert(response);
++    response->status = OGS_SBI_HTTP_STATUS_OK;
++    response->http.content = ogs_strdup(json);
++    ogs_assert(response->http.content);
++    response->http.content_length = strlen(json);
++    cJSON_free(json);
++    ogs_sbi_header_set(response->http.headers,
++            OGS_SBI_CONTENT_TYPE, OGS_SBI_CONTENT_JSON_TYPE);
++    ogs_assert(true == ogs_sbi_server_send_response(stream, response));
++
++    return true;
++}
++
+ bool udr_nudr_dr_handle_subscription_context(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *recvmsg)
+ {
+diff --git a/src/udr/nudr-handler.h b/src/udr/nudr-handler.h
+index d0977ab08..f2dfde470 100644
+--- a/src/udr/nudr-handler.h
++++ b/src/udr/nudr-handler.h
+@@ -26,12 +26,16 @@
+ extern "C" {
+ #endif
+ 
++#define UDR_RESOURCE_NAME_IDENTITY_DATA "identity-data"
++
+ bool udr_nudr_dr_handle_subscription_authentication(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *message);
+ bool udr_nudr_dr_handle_subscription_context(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *message);
+ bool udr_nudr_dr_handle_subscription_provisioned(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *message);
++bool udr_nudr_dr_handle_subscription_identity(
++        ogs_sbi_stream_t *stream, ogs_sbi_message_t *message);
+ 
+ bool udr_nudr_dr_handle_policy_data(
+         ogs_sbi_stream_t *stream, ogs_sbi_message_t *message);
+diff --git a/src/udr/udr-sm.c b/src/udr/udr-sm.c
+index fe96f3486..10e0a95dd 100644
+--- a/src/udr/udr-sm.c
++++ b/src/udr/udr-sm.c
+@@ -143,6 +143,11 @@ void udr_state_operational(ogs_fsm_t *s, udr_event_t *e)
+                     udr_nudr_dr_handle_subscription_context(stream, &message);
+                     break;
+ 
++                CASE(UDR_RESOURCE_NAME_IDENTITY_DATA)
++                    udr_nudr_dr_handle_subscription_identity(
++                            stream, &message);
++                    break;
++
+                 DEFAULT
+                     SWITCH(message.h.resource.component[3])
+                     CASE(OGS_SBI_RESOURCE_NAME_PROVISIONED_DATA)
+-- 
+2.43.0
+

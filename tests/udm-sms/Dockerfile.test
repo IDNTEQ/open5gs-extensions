@@ -1,0 +1,8 @@
+# Runtime libraries for an Open5GS build tree (Ubuntu 24.04), used by run.sh:
+#   docker build -t o5gs-ext-test -f tests/udm-sms/Dockerfile.test tests/udm-sms
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      meson ninja-build python3 libsctp1 libgnutls30t64 libgcrypt20 libssl3t64 libidn12 \
+      libmongoc-1.0-0t64 libbson-1.0-0t64 libyaml-0-2 libnghttp2-14 libmicrohttpd12t64 \
+      libcurl3t64-gnutls libtins4.5 libtalloc2 iproute2 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
